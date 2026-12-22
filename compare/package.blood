@@ -1,0 +1,8 @@
+/// The `uap_compare` program: times the default and the sorting parser over `uas`, as uap-go's
+/// `test.go` does.
+Package {
+    name: "uap_compare"
+    version: "0.1.0"
+    entry: "uap_compare.main"
+    deps: [Dep { name: "uaparser" }]
+}

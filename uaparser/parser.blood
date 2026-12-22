@@ -1,0 +1,174 @@
+/// `uaparser.Parser` answers which browser, operating system and device a user agent string names.
+namespace uaparser
+
+/// Lookup bits for [[Options]]' `mode`.
+pub const LOOKUP_OS: u64 = 1
+pub const LOOKUP_USER_AGENT: u64 = 2
+pub const LOOKUP_DEVICE: u64 = 4
+
+pub const MIN_MISSES_THRESHOLD: u64 = 100_000
+pub const DEFAULT_MISSES_THRESHOLD: u64 = 500_000
+pub const DEFAULT_MATCH_IDX_NOT_OK: i64 = 20
+pub const DEFAULT_CACHE_SIZE: i64 = 1024
+
+/// How to build a [[Parser]]. Every field has uap-go's default.
+pub struct Options {
+    /// Which lookups `parse` runs, as `LOOKUP_*` bits.
+    pub mode: u64 = 7
+    /// Move the patterns that match most to the front. This trades uap-core's priorities for
+    /// speed, so a user agent that several patterns match can change family.
+    pub use_sort: bool = false
+    /// How many late matches start a sort, at least [[MIN_MISSES_THRESHOLD]].
+    pub misses_threshold: u64 = DEFAULT_MISSES_THRESHOLD
+    /// The last position that does not count as a late match.
+    pub match_idx_not_ok: i64 = DEFAULT_MATCH_IDX_NOT_OK
+    /// Log every sort through `std.Log`.
+    pub debug: bool = false
+    /// Answers to keep for each lookup. Zero or less means [[DEFAULT_CACHE_SIZE]].
+    pub cache_size: i64 = DEFAULT_CACHE_SIZE
+    /// Patterns to use instead of the embedded ones.
+    pub definitions: Option<RegexDefinitions> = .None
+}
+
+@derive(Copy)
+priv struct Config {
+    priv mode: u64
+    priv use_sort: bool
+    priv misses_threshold: u64
+    priv match_idx_not_ok: u64
+    priv debug: bool
+}
+
+/// Compiled definitions and a cache of recent answers. Tasks can share one by borrowing it; hand
+/// it to [[Parser.close]] when done.
+pub struct Parser {
+    priv config: Config
+    priv ua_rules: RuleSet
+    priv os_rules: RuleSet
+    priv device_rules: RuleSet
+}
+
+/// Compile the definitions in `options`, or the embedded ones.
+pub fn Parser.new(move options: Options) -> Parser fails { Error } {
+    let defs = match options.definitions {
+        .Some(given) => given.clone(),
+        .None => RegexDefinitions.embedded()?,
+    }
+    let ua: Vec<Rule> = Vec.with_capacity(defs.ua.len())
+    for p in defs.ua {
+        ua.push(rule(p.regex_flag, p.regex, [
+            or_group(p.family_replacement, "$1"),
+            or_group(p.v1_replacement, "$2"),
+            or_group(p.v2_replacement, "$3"),
+            or_group(p.v3_replacement, "$4"),
+        ])?)
+    }
+    let os: Vec<Rule> = Vec.with_capacity(defs.os.len())
+    for p in defs.os {
+        os.push(rule(p.regex_flag, p.regex, [
+            or_group(p.os_replacement, "$1"),
+            or_group(p.v1_replacement, "$2"),
+            or_group(p.v2_replacement, "$3"),
+            or_group(p.v3_replacement, "$4"),
+            or_group(p.v4_replacement, "$5"),
+        ])?)
+    }
+    let device: Vec<Rule> = Vec.with_capacity(defs.device.len())
+    for p in defs.device {
+        device.push(rule(p.regex_flag, p.regex, [
+            or_group(p.device_replacement, "$1"),
+            p.brand_replacement.clone(),
+            or_group(p.model_replacement, "$1"),
+        ])?)
+    }
+    let size = if options.cache_size <= 0 { DEFAULT_CACHE_SIZE } else { options.cache_size }
+    let entries = std.num.min(size.to_u64(), cache.MAX_ENTRIES)
+    let (ua_cache, os_cache, device_cache) = try {
+        (arc_new(entries)?, arc_new(entries)?, arc_new(entries)?)
+    } catch {
+        cache.Error.InvalidConfig => fail Error.Definitions { why: "the cache size is out of range" },
+    }
+    Parser {
+        config: Config {
+            mode: options.mode,
+            use_sort: options.use_sort,
+            misses_threshold: std.num.max(options.misses_threshold, MIN_MISSES_THRESHOLD),
+            match_idx_not_ok: std.num.max(options.match_idx_not_ok, 0).to_u64(),
+            debug: options.debug,
+        },
+        ua_rules: rule_set(move ua, 4, false, move ua_cache),
+        os_rules: rule_set(move os, 5, false, move os_cache),
+        device_rules: rule_set(move device, 3, true, move device_cache),
+    }
+}
+
+/// Release the parser.
+pub fn Parser.close(move p: Parser) {
+    let Parser { ua_rules, os_rules, device_rules, .. } = move p
+    close_rule_set(move ua_rules)
+    close_rule_set(move os_rules)
+    close_rule_set(move device_rules)
+}
+
+/// Run every lookup the parser's mode asks for, side by side.
+pub fn Parser.parse(p: Parser, line: str) -> Client needs { std.tasks.Tasks, std.Log } {
+    let (user_agent, os, device) = all {
+        user_agent_if(p, line, (p.config.mode & LOOKUP_USER_AGENT) != 0),
+        os_if(p, line, (p.config.mode & LOOKUP_OS) != 0),
+        device_if(p, line, (p.config.mode & LOOKUP_DEVICE) != 0),
+    }
+    if p.config.use_sort { check_and_sort(p) }
+    Client { user_agent, os, device }
+}
+
+priv fn user_agent_if(p: Parser, line: str, wanted: bool) -> Option<UserAgent> {
+    if wanted { .Some(p.parse_user_agent(line)) } else { .None }
+}
+
+priv fn os_if(p: Parser, line: str, wanted: bool) -> Option<Os> {
+    if wanted { .Some(p.parse_os(line)) } else { .None }
+}
+
+priv fn device_if(p: Parser, line: str, wanted: bool) -> Option<Device> {
+    if wanted { .Some(p.parse_device(line)) } else { .None }
+}
+
+/// The browser `line` names, with family `Other` when no pattern matches.
+pub fn Parser.parse_user_agent(p: Parser, line: str) -> UserAgent {
+    let f = lookup(p.ua_rules, line, p.config)
+    UserAgent { family: f[0].clone(), major: f[1].clone(), minor: f[2].clone(), patch: f[3].clone() }
+}
+
+/// The operating system `line` names, with family `Other` when no pattern matches.
+pub fn Parser.parse_os(p: Parser, line: str) -> Os {
+    let f = lookup(p.os_rules, line, p.config)
+    Os {
+        family: f[0].clone(),
+        major: f[1].clone(),
+        minor: f[2].clone(),
+        patch: f[3].clone(),
+        patch_minor: f[4].clone(),
+    }
+}
+
+/// The device `line` names, with family `Other` when no pattern matches.
+pub fn Parser.parse_device(p: Parser, line: str) -> Device {
+    let f = lookup(p.device_rules, line, p.config)
+    Device { family: f[0].clone(), brand: f[1].clone(), model: f[2].clone() }
+}
+
+/// Late user agent matches since the last sort.
+pub fn Parser.user_agent_misses(p: Parser) -> u64 { p.ua_rules.misses.load(.Relaxed) }
+
+/// Late operating system matches since the last sort.
+pub fn Parser.os_misses(p: Parser) -> u64 { p.os_rules.misses.load(.Relaxed) }
+
+/// Late device matches since the last sort.
+pub fn Parser.device_misses(p: Parser) -> u64 { p.device_rules.misses.load(.Relaxed) }
+
+priv fn check_and_sort(p: Parser) needs { std.Log } {
+    let threshold = p.config.misses_threshold
+    if sort_if_due(p.ua_rules, threshold) && p.config.debug { std.Log.debug("Sorting UserAgents slice") }
+    if sort_if_due(p.os_rules, threshold) && p.config.debug { std.Log.debug("Sorting OS slice") }
+    if sort_if_due(p.device_rules, threshold) && p.config.debug { std.Log.debug("Sorting Device slice") }
+}

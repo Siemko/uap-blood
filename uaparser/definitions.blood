@@ -1,0 +1,134 @@
+/// The uap-core regex definitions: what each parser looks for and how it names what it finds.
+namespace uaparser
+
+/// Why a parser could not be built.
+@derive(Eq, Show)
+pub enum Error {
+    /// The definitions are not valid YAML.
+    Yaml { line: u64, col: u64, msg: str }
+    /// The YAML does not have the shape of a uap-core `regexes.yaml`.
+    Definitions { why: str }
+    /// A definition's regular expression does not compile.
+    Regex { regex: str, why: str }
+}
+
+/// One `user_agent_parsers` entry. An empty replacement takes the matching capture group.
+@derive(Eq, Show)
+pub struct UserAgentPattern {
+    pub regex: str
+    pub regex_flag: str = ""
+    pub family_replacement: str = ""
+    pub v1_replacement: str = ""
+    pub v2_replacement: str = ""
+    pub v3_replacement: str = ""
+}
+
+/// One `os_parsers` entry. An empty replacement takes the matching capture group.
+@derive(Eq, Show)
+pub struct OsPattern {
+    pub regex: str
+    pub regex_flag: str = ""
+    pub os_replacement: str = ""
+    pub v1_replacement: str = ""
+    pub v2_replacement: str = ""
+    pub v3_replacement: str = ""
+    pub v4_replacement: str = ""
+}
+
+/// One `device_parsers` entry. An empty device or model replacement takes the first capture group;
+/// an empty brand stays empty.
+@derive(Eq, Show)
+pub struct DevicePattern {
+    pub regex: str
+    pub regex_flag: str = ""
+    pub device_replacement: str = ""
+    pub brand_replacement: str = ""
+    pub model_replacement: str = ""
+}
+
+/// Every pattern a [[Parser]] tries, in priority order.
+@derive(Eq, Show)
+pub struct RegexDefinitions {
+    pub ua: Vec<UserAgentPattern> = []
+    pub os: Vec<OsPattern> = []
+    pub device: Vec<DevicePattern> = []
+}
+
+/// The definitions built into this package.
+pub fn RegexDefinitions.embedded() -> RegexDefinitions fails { Error } {
+    RegexDefinitions.parse(DEFINITION_YAML)?
+}
+
+/// Read definitions in the format of uap-core's `regexes.yaml`.
+pub fn RegexDefinitions.parse(text: str) -> RegexDefinitions fails { Error } {
+    let doc = try { yaml.parse(text)? } catch {
+        yaml.Error { line, col, msg, .. } => fail Error.Yaml { line, col, msg },
+    }
+    let defs = RegexDefinitions {}
+    let .Some(root) = doc.root_id() else { return defs }
+    if doc.is_null(root) { return defs }
+    if !(doc.kind(root) is .Map) {
+        fail Error.Definitions { why: "the document is not a mapping" }
+    }
+    for item in section(doc, root, "user_agent_parsers")? {
+        defs.ua.push(UserAgentPattern {
+            regex: text_field(doc, item, "regex")?,
+            regex_flag: text_field(doc, item, "regex_flag")?,
+            family_replacement: text_field(doc, item, "family_replacement")?,
+            v1_replacement: text_field(doc, item, "v1_replacement")?,
+            v2_replacement: text_field(doc, item, "v2_replacement")?,
+            v3_replacement: text_field(doc, item, "v3_replacement")?,
+        })
+    }
+    for item in section(doc, root, "os_parsers")? {
+        defs.os.push(OsPattern {
+            regex: text_field(doc, item, "regex")?,
+            regex_flag: text_field(doc, item, "regex_flag")?,
+            os_replacement: text_field(doc, item, "os_replacement")?,
+            v1_replacement: text_field(doc, item, "os_v1_replacement")?,
+            v2_replacement: text_field(doc, item, "os_v2_replacement")?,
+            v3_replacement: text_field(doc, item, "os_v3_replacement")?,
+            v4_replacement: text_field(doc, item, "os_v4_replacement")?,
+        })
+    }
+    for item in section(doc, root, "device_parsers")? {
+        defs.device.push(DevicePattern {
+            regex: text_field(doc, item, "regex")?,
+            regex_flag: text_field(doc, item, "regex_flag")?,
+            device_replacement: text_field(doc, item, "device_replacement")?,
+            brand_replacement: text_field(doc, item, "brand_replacement")?,
+            model_replacement: text_field(doc, item, "model_replacement")?,
+        })
+    }
+    defs
+}
+
+/// The entries of the sequence `key`, or none when it is missing or null.
+priv fn section(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Vec<yaml.NodeId> fails { Error } {
+    let out: Vec<yaml.NodeId> = []
+    let .Some(found) = doc.get(root, key) else { return out }
+    let list = doc.resolve(found) ?? found
+    if doc.is_null(list) { return out }
+    if !(doc.kind(list) is .Seq) { fail Error.Definitions { why: "`$key` is not a sequence" } }
+    let next = doc.first_child(list)
+    while next is .Some(id) {
+        let item = doc.resolve(id) ?? id
+        if !(doc.kind(item) is .Map) {
+            fail Error.Definitions { why: "an entry of `$key` is not a mapping" }
+        }
+        out.push(item)
+        next = doc.next_child(list, id)
+    }
+    out
+}
+
+/// The scalar `key` of `item` as text, empty when it is missing or null.
+priv fn text_field(doc: yaml.Doc, item: yaml.NodeId, key: str) -> str fails { Error } {
+    let .Some(found) = doc.get(item, key) else { return "" }
+    let id = doc.resolve(found) ?? found
+    if doc.is_null(id) { return "" }
+    match doc.as_str(id) {
+        .Some(text) => text,
+        .None => fail Error.Definitions { why: "`$key` is not a string" },
+    }
+}

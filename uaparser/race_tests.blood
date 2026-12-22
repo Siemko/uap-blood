@@ -1,0 +1,150 @@
+/// uap-go's `race_test.go`: one parser shared by many tasks on real threads.
+namespace uaparser
+
+priv const TASKS: u64 = 16
+priv const ITERATIONS: u64 = 50
+
+priv fn task_ids(count: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..count { ids.push(i) }
+    ids
+}
+
+priv fn sum(counts: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for n in counts { total += n }
+    total
+}
+
+priv struct Expected { ua: str, family: str, os: str }
+
+priv fn shared_cases() -> Vec<Expected> {
+    [
+        Expected {
+            ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+            family: "Chrome",
+            os: "Windows",
+        },
+        Expected {
+            ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15",
+            family: "Safari",
+            os: "Mac OS X",
+        },
+        Expected {
+            ua: "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/119.0",
+            family: "Firefox",
+            os: "Linux",
+        },
+        Expected {
+            ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+            family: "Mobile Safari UI/WKWebView",
+            os: "iOS",
+        },
+        Expected { ua: "UnknownCustomBot/1.0", family: "UnknownCustomBot", os: "Other" },
+    ]
+}
+
+priv const SAMPLE_UA: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
+
+priv fn sort_cases() -> Vec<str> {
+    [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15",
+        "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/119.0",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        "CustomCrawler/2.0 (Testing bot)",
+        "YetAnotherBot/3.0",
+    ]
+}
+
+priv fn build_and_close() -> u64 {
+    match (try Parser.new(Options {})) {
+        .Ok(p) => { Parser.close(move p); 1 },
+        .Err(_) => 0,
+    }
+}
+
+/// How many of one task's parses gave the expected client.
+priv fn parse_shared(p: Parser, task: u64) -> u64 needs { std.tasks.Tasks, std.Log } {
+    let cases = shared_cases()
+    let good: u64 = 0
+    for i in 0..ITERATIONS {
+        let at = (task + i) % cases.len()
+        let client = p.parse(cases[at].ua)
+        let family = match client.user_agent { .Some(ua) => ua.family == cases[at].family, .None => false }
+        let os = match client.os { .Some(os) => os.family == cases[at].os, .None => false }
+        if family && os && client.device is .Some(_) { good += 1 }
+    }
+    good
+}
+
+/// Like [[parse_shared]] for one lookup, chosen by the task's number.
+priv fn parse_one_kind(p: Parser, task: u64) -> u64 {
+    let good: u64 = 0
+    for i in 0..ITERATIONS {
+        let ok = match task % 3 {
+            0 => p.parse_user_agent(SAMPLE_UA).family == "Chrome",
+            1 => p.parse_os(SAMPLE_UA).family == "Windows",
+            _ => !p.parse_device(SAMPLE_UA).family.is_empty(),
+        }
+        if ok { good += 1 }
+    }
+    good
+}
+
+/// Mix whole parses, which may sort, with single lookups.
+priv fn parse_while_sorting(p: Parser, task: u64) -> u64 needs { std.tasks.Tasks, std.Log } {
+    let lines = sort_cases()
+    let good: u64 = 0
+    for i in 0..ITERATIONS {
+        let line = lines[(task + i) % lines.len()].clone()
+        let ok = match i % 4 {
+            0 => {
+                let client = p.parse(line)
+                client.user_agent is .Some(_) && client.os is .Some(_) && client.device is .Some(_)
+            },
+            1 => !p.parse_user_agent(line).family.is_empty(),
+            2 => !p.parse_os(line).family.is_empty(),
+            _ => !p.parse_device(line).family.is_empty(),
+        }
+        if ok { good += 1 }
+    }
+    good
+}
+
+test "TestNewConcurrent_NoRaceOnDefaultRegexDefinitions" {
+    provide { std.tasks.PoolTasks } {
+        assert sum(std.tasks.par_map(task_ids(TASKS), { _ => build_and_close() })) == TASKS
+    }
+}
+
+test "TestConcurrentParse_SharedParser" {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let p = Parser.new(Options {})?
+        let good = sum(std.tasks.par_map(task_ids(TASKS), { task => parse_shared(p, task) }))
+        p.close()
+        assert good == TASKS * ITERATIONS
+    }
+}
+
+test "TestConcurrentSubParsers_SharedParser" {
+    provide { std.tasks.PoolTasks } {
+        let p = Parser.new(Options {})?
+        let good = sum(std.tasks.par_map(task_ids(TASKS * 3), { task => parse_one_kind(p, task) }))
+        p.close()
+        assert good == TASKS * 3 * ITERATIONS
+    }
+}
+
+test "TestConcurrentParseWithSort_SharedParser" {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let p = Parser.new(Options { use_sort: true, cache_size: 1, match_idx_not_ok: 0 })?
+        // Below the minimum, so that sorts keep happening while the tasks run.
+        p.config.misses_threshold = 5
+        let good = sum(std.tasks.par_map(task_ids(TASKS), { task => parse_while_sorting(p, task) }))
+        let order = p.ua_rules.order.with { mut order => order.clone() }
+        p.close()
+        assert good == TASKS * ITERATIONS
+        assert order[0] != 0
+    }
+}

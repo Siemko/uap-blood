@@ -1,0 +1,111 @@
+/// uap-go's `parsing_test.go`, over the same uap-core fixtures. Run from the workspace root.
+namespace uaparser
+
+/// A parser over the submodule's `regexes.yaml`, as uap-go's tests build theirs.
+priv fn core_parser() -> Parser needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let definitions = RegexDefinitions.parse(std.sys.Fs.read_text("uap-core/regexes.yaml")?)?
+    Parser.new(Options { definitions: .Some(definitions) })?
+}
+
+priv fn load_fixture(path: str) -> yaml.Doc needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, yaml.Error } {
+    yaml.parse(std.sys.Fs.read_text(path)?)?
+}
+
+/// Check that `path` holds `count` cases and that `answer` gives the expected `fields` for each.
+priv fn assert_fixture(
+    path: str,
+    count: u64,
+    fields: Vec<str>,
+    answer: str -> Vec<str> from { answer },
+) needs { std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError, std.Malformed, yaml.Error } {
+    let doc = load_fixture(path)?
+    let .Some(root) = doc.root_id() else { fail Error.Definitions { why: "$path is empty" } }
+    let cases = section(doc, root, "test_cases")?
+    std.test.assert_eq("$path: cases", cases.len(), count)
+    for id in cases {
+        let input = text_field(doc, id, "user_agent_string")?
+        let want: Vec<str> = []
+        for field in fields { want.push(text_field(doc, id, field)?) }
+        let got = answer(input)
+        if got != want {
+            std.test.fail_msg("$path: $input: got ${std.text.join(got, " | ")}, want ${std.text.join(want, " | ")}")
+        }
+    }
+}
+
+priv fn os_fields(os: Os) -> Vec<str> {
+    [os.family.clone(), os.major.clone(), os.minor.clone(), os.patch.clone(), os.patch_minor.clone()]
+}
+
+test "TestOSParsing" {
+    provide { std.sys.Host } {
+        let p = core_parser()?
+        defer Parser.close(move p)
+        let fields: Vec<str> = ["family", "major", "minor", "patch", "patch_minor"]
+        assert_fixture("uap-core/test_resources/additional_os_tests.yaml", 23, fields, { s => os_fields(p.parse_os(s)) })?
+        assert_fixture("uap-core/tests/test_os.yaml", 480, fields, { s => os_fields(p.parse_os(s)) })?
+    }
+}
+
+test "TestReadsInternalYAML" {
+    let p = Parser.new(Options {})?
+    assert p.ua_rules.rules.len() > 0 && p.os_rules.rules.len() > 0 && p.device_rules.rules.len() > 0
+    p.close()
+}
+
+test "TestUAParsing" {
+    provide { std.sys.Host } {
+        let p = core_parser()?
+        defer Parser.close(move p)
+        let fields: Vec<str> = ["family", "major", "minor", "patch"]
+        let resources: Vec<(str, u64)> = [
+            ("uap-core/test_resources/pgts_browser_list.yaml", 12500),
+            ("uap-core/test_resources/firefox_user_agent_strings.yaml", 244),
+            ("uap-core/tests/test_ua.yaml", 1465),
+        ]
+        for (path, count) in resources {
+            assert_fixture(path, count, fields, { s =>
+                let ua = p.parse_user_agent(s)
+                [ua.family.clone(), ua.major.clone(), ua.minor.clone(), ua.patch.clone()]
+            })?
+        }
+    }
+}
+
+test "TestDeviceParsing" {
+    provide { std.sys.Host } {
+        let p = core_parser()?
+        defer Parser.close(move p)
+        assert_fixture("uap-core/tests/test_device.yaml", 16125, ["family", "brand", "model"], { s =>
+            let device = p.parse_device(s)
+            [device.family.clone(), device.brand.clone(), device.model.clone()]
+        })?
+    }
+}
+
+test "TestGenericParseMethodConcurrency" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let p = core_parser()?
+        defer Parser.close(move p)
+        let fields: Vec<str> = ["family", "major", "minor", "patch", "patch_minor"]
+        assert_fixture("uap-core/tests/test_os.yaml", 480, fields, { s =>
+            match p.parse(s).os {
+                .Some(os) => os_fields(os),
+                .None => ["no OS"],
+            }
+        })?
+    }
+}
+
+test "TestNewWithZeroCacheSize" {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let line = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        let sizes: Vec<i64> = [0, -1]
+        for size in sizes {
+            let p = Parser.new(Options { cache_size: size })?
+            let family = match p.parse(line).user_agent { .Some(ua) => ua.family.clone(), .None => "" }
+            p.close()
+            assert family == "Chrome"
+        }
+    }
+}

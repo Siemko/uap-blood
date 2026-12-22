@@ -1,0 +1,137 @@
+/// Trying one section's patterns in order until one names what it found.
+namespace uaparser
+
+/// A compiled pattern with a template for each field, the family first.
+priv struct Rule {
+    priv matcher: regex.Matcher
+    priv templates: Vec<str>
+    priv matches: Atomic<u64>
+}
+
+/// The patterns of one lookup, and the order to try them in.
+priv struct RuleSet {
+    priv rules: Vec<Rule>
+    priv order: Mutex<Vec<u64>>
+    /// Matches found late in the order since the last sort.
+    priv misses: Atomic<u64>
+    priv cache: Mutex<ArcCache>
+    /// How many fields a rule fills.
+    priv width: u64
+    priv trim: bool
+}
+
+priv fn rule(flags: str, expr: str, move templates: Vec<str>) -> Rule fails { Error } {
+    Rule { matcher: compile_regex(flags, expr)?, templates, matches: Atomic.new(0) }
+}
+
+/// `text`, or `fallback` when a definition leaves the replacement out.
+priv fn or_group(text: str, fallback: str) -> str {
+    if text.is_empty() { fallback.clone() } else { text.clone() }
+}
+
+priv fn rule_set(move rules: Vec<Rule>, width: u64, trim: bool, move answers: ArcCache) -> RuleSet {
+    let order: Vec<u64> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() { order.push(i) }
+    RuleSet { rules, order: Mutex.new(move order), misses: Atomic.new(0), cache: Mutex.new(move answers), width, trim }
+}
+
+priv fn close_rule_set(move set: RuleSet) {
+    let RuleSet { order, cache, .. } = move set
+    let _ = Mutex.into_inner(move order)
+    let _ = Mutex.into_inner(move cache)
+}
+
+/// The fields for `line`, from the cache when it was asked for before.
+priv fn lookup(set: RuleSet, line: str, config: Config) -> Vec<str> {
+    if set.cache.with({ mut c => arc_get(mut c, line) }) is .Some(hit) { return hit }
+    let fields = find_fields(set, line, config)
+    set.cache.with { mut c => arc_add(mut c, line, fields.clone()) }
+    fields
+}
+
+/// The fields of the first rule whose family is not empty. When there is none the family is
+/// `Other`, and like uap-go the other fields keep what the last matching rule gave them.
+priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
+    let fields: Vec<str> = []
+    if config.use_sort {
+        // Searching a copy keeps the lock short and a concurrent sort out of the way.
+        let order = set.order.with { mut order => order.clone() }
+        for i in 0..order.len() {
+            if apply_rule(set.rules[order[i]], line, set.trim, mut fields) {
+                note_position(set, i, config)
+                return fields
+            }
+        }
+    } else {
+        for i in 0..set.rules.len() {
+            if apply_rule(set.rules[i], line, set.trim, mut fields) {
+                note_position(set, i, config)
+                return fields
+            }
+        }
+    }
+    while fields.len() < set.width { fields.push("") }
+    fields[0] = "Other"
+    fields
+}
+
+/// Fill `fields` when `r` matches, and tell whether that named a family.
+priv fn apply_rule(r: Rule, line: str, trim: bool, mut fields: Vec<str>) -> bool {
+    let .Some(captures) = r.matcher.captures(line) else { return false }
+    fields.clear()
+    for template in r.templates {
+        let expanded = std.text.from_utf8_lossy(regex.expand_template(template, line, captures).view_of())
+        if trim { fields.push(trim_space(expanded)) } else { fields.push(move expanded) }
+    }
+    if fields[0].is_empty() { return false }
+    let _ = r.matches.fetch_add(1, .Relaxed)
+    true
+}
+
+priv fn note_position(set: RuleSet, position: u64, config: Config) {
+    if position > config.match_idx_not_ok { let _ = set.misses.fetch_add(1, .Relaxed) }
+}
+
+/// Put the most matched rules first once `threshold` matches came late, and tell whether it did.
+/// Rules that matched equally often keep their priority.
+priv fn sort_if_due(set: RuleSet, threshold: u64) -> bool {
+    if set.misses.load(.Relaxed) < threshold { return false }
+    set.order.with { mut order => sort_order(set, mut order, threshold) }
+}
+
+priv fn sort_order(set: RuleSet, mut order: Vec<u64>, threshold: u64) -> bool {
+    if set.misses.load(.Relaxed) < threshold { return false }
+    set.misses.store(0, .Relaxed)
+    let counts: Vec<u64> = Vec.with_capacity(set.rules.len())
+    for i in 0..set.rules.len() { counts.push(match_count(set.rules[i])) }
+    order.sort_by { a, b =>
+        let by_count = counts[b].cmp(counts[a])
+        if by_count is .Equal { a.cmp(b) } else { by_count }
+    }
+    true
+}
+
+priv fn match_count(r: Rule) -> u64 { r.matches.load(.Relaxed) }
+
+/// Go's `strings.TrimSpace`, which also trims Unicode white space.
+priv fn trim_space(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + std.text.scalar_len(s.byte(at))
+        if !is_space(c) {
+            if start == s.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { "" } else { s[start..end].clone() }
+}
+
+priv fn is_space(c: u32) -> bool {
+    match c {
+        9 | 10 | 11 | 12 | 13 | 32 | 0x85 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 => true,
+        _ => c >= 0x2000 && c <= 0x200a,
+    }
+}

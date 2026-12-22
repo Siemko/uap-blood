@@ -1,0 +1,33 @@
+/// uap-go's older constructors, kept so that its callers can move over one for one.
+namespace uaparser
+
+/// Deprecated: use [[Parser.new]] with [[Options]].
+pub fn new_with_options(
+    regex_file: str,
+    mode: u64,
+    threshold: u64,
+    top_cnt: i64,
+    use_sort: bool,
+    debug_mode: bool,
+    cache_size: i64,
+) -> Parser needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let definitions = RegexDefinitions.parse(std.sys.Fs.read_text(regex_file)?)?
+    Parser.new(Options {
+        definitions: .Some(definitions),
+        mode,
+        match_idx_not_ok: top_cnt,
+        use_sort,
+        misses_threshold: threshold,
+        debug: debug_mode,
+        cache_size,
+    })?
+}
+
+/// Deprecated: use [[Parser.new]] with `Options {}`.
+pub fn new_from_saved() -> Parser fails { Error } { Parser.new(Options {})? }
+
+/// Deprecated: use [[Parser.new]] with [[RegexDefinitions.parse]].
+pub fn new_from_bytes(data: [u8]) -> Parser fails { Error, std.Malformed } {
+    let definitions = RegexDefinitions.parse(std.text.from_utf8_slice(data)?)?
+    Parser.new(Options { definitions: .Some(definitions) })?
+}

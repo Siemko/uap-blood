@@ -1,0 +1,139 @@
+/// Go `regexp` syntax on top of `pkg/regex`. The uap-core patterns are written for engines whose
+/// `\d`, `\w`, `\s` and `\b` read ASCII only, while `pkg/regex` reads them as Unicode and gives
+/// `[`, `&&`, `--` and `~~` a meaning inside a class.
+namespace uaparser
+
+/// Compile `expr` with Go's `(?flags)` prefix.
+priv fn compile_regex(flags: str, expr: str) -> regex.Matcher fails { Error } {
+    let source = if flags.is_empty() { go_syntax(expr) } else { "(?$flags)${go_syntax(expr)}" }
+    try {
+        regex.Matcher.compile(source, regex.CompileOptions { budget: .Runtime })?
+    } catch {
+        regex.Refused { why, .. } => fail Error.Regex { regex: expr.clone(), why },
+    }
+}
+
+/// Rewrite a Go pattern so that `pkg/regex` reads it the way Go does.
+priv fn go_syntax(expr: str) -> str {
+    let src: [u8] = expr
+    let out = std.bytes.Bytes.with_capacity(expr.len() + 32)
+    let at: u64 = 0
+    while at < src.len() {
+        if src[at] == '[' {
+            at = push_class(src, at, mut out)
+        } else if src[at] == '\\' && at + 1 < src.len() {
+            if perl_class(src[at + 1]) is .Some(items) {
+                out.push_byte('[')
+                out.push_str(items)
+                out.push_byte(']')
+                at += 2
+            } else if src[at + 1] == 'b' || src[at + 1] == 'B' {
+                out.push_str("(?-u:")
+                out.push_bytes(src[at..at + 2])
+                out.push_byte(')')
+                at += 2
+            } else {
+                out.push_bytes(src[at..at + 2])
+                at += 2
+            }
+        } else {
+            out.push_byte(src[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The class items a Perl escape stands for in Go. Its `\s` leaves out `\v`.
+priv fn perl_class(name: u8) -> Option<str> {
+    match name {
+        'd' => .Some("0-9"),
+        'D' => .Some("^0-9"),
+        'w' => .Some("0-9A-Za-z_"),
+        'W' => .Some("^0-9A-Za-z_"),
+        's' => .Some(r"\t\n\f\r "),
+        'S' => .Some(r"^\t\n\f\r "),
+        _ => .None,
+    }
+}
+
+/// Copy the bracketed class that starts at `start`, returning the offset after it.
+priv fn push_class(src: [u8], start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let at = start + 1
+    out.push_byte('[')
+    if at < src.len() && src[at] == '^' {
+        out.push_byte('^')
+        at += 1
+    }
+    let first = true
+    while at < src.len() && (first || src[at] != ']') {
+        first = false
+        let group = class_group_end(src, at)
+        if group > at {
+            if src[at] == '\\' && perl_class(src[at + 1]) is .Some(items) {
+                // A nested class keeps a negated escape to itself.
+                out.push_byte('[')
+                out.push_str(items)
+                out.push_byte(']')
+            } else {
+                out.push_bytes(src[at..group])
+            }
+            at = group
+            continue
+        }
+        at = push_class_char(src, at, mut out)
+        if at + 1 < src.len() && src[at] == '-' && src[at + 1] != ']' {
+            out.push_byte('-')
+            at = push_class_char(src, at + 1, mut out)
+        }
+    }
+    if at < src.len() {
+        out.push_byte(']')
+        at += 1
+    }
+    at
+}
+
+/// The end of a `[:name:]`, `\d`-like or `\p{..}` item at `at`, or `at` when a character is there.
+priv fn class_group_end(src: [u8], at: u64) -> u64 {
+    if at + 1 >= src.len() { return at }
+    let next = src[at + 1]
+    if src[at] == '[' && next == ':' {
+        for i in at + 2..src.len() - 1 {
+            if src[i] == ':' && src[i + 1] == ']' { return i + 2 }
+        }
+        return at
+    }
+    if src[at] != '\\' { return at }
+    if next == 'p' || next == 'P' { return escape_end(src, at) }
+    if perl_class(next) is .Some(_) { at + 2 } else { at }
+}
+
+/// The end of the escape at `at`, with the braces or hex digits that belong to it.
+priv fn escape_end(src: [u8], at: u64) -> u64 {
+    let end = at + 2
+    let name = src[at + 1]
+    if name == 'x' || name == 'p' || name == 'P' {
+        if end < src.len() && src[end] == '{' {
+            while end < src.len() && src[end] != '}' { end += 1 }
+            end += 1
+        } else {
+            end += if name == 'x' { 2 } else { 1 }
+        }
+    }
+    std.num.min(end, src.len())
+}
+
+/// Copy one class character, escaping those `pkg/regex` reads as syntax.
+priv fn push_class_char(src: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let b = src[at]
+    if b == '\\' && at + 1 < src.len() {
+        let end = escape_end(src, at)
+        out.push_bytes(src[at..end])
+        return end
+    }
+    if b == '[' || b == ']' || b == '^' || b == '-' || b == '&' || b == '~' { out.push_byte('\\') }
+    let end = std.num.min(at + std.text.scalar_len(b), src.len())
+    out.push_bytes(src[at..end])
+    end
+}

@@ -1,0 +1,71 @@
+/// What a parser finds in a user agent string.
+namespace uaparser
+
+/// A browser or other client program.
+@derive(Eq, Show)
+pub struct UserAgent {
+    pub family: str = ""
+    pub major: str = ""
+    pub minor: str = ""
+    pub patch: str = ""
+}
+
+/// `family` and the version, such as `Chrome 120.0.0`.
+pub fn UserAgent.to_string(ua: UserAgent) -> str { with_version(ua.family, ua.to_version_string()) }
+
+/// The known version parts joined with dots.
+pub fn UserAgent.to_version_string(ua: UserAgent) -> str {
+    version_string(ua.major, [ua.minor.clone(), ua.patch.clone()])
+}
+
+/// An operating system.
+@derive(Eq, Show)
+pub struct Os {
+    pub family: str = ""
+    pub major: str = ""
+    pub minor: str = ""
+    pub patch: str = ""
+    pub patch_minor: str = ""
+}
+
+/// `family` and the version, such as `Mac OS X 10.15.7`.
+pub fn Os.to_string(os: Os) -> str { with_version(os.family, os.to_version_string()) }
+
+/// The known version parts joined with dots.
+pub fn Os.to_version_string(os: Os) -> str {
+    version_string(os.major, [os.minor.clone(), os.patch.clone(), os.patch_minor.clone()])
+}
+
+/// A device and who makes it.
+@derive(Eq, Show)
+pub struct Device {
+    pub family: str = ""
+    pub brand: str = ""
+    pub model: str = ""
+}
+
+/// The device's `family`.
+pub fn Device.to_string(device: Device) -> str { device.family.clone() }
+
+/// The answer to each lookup the parser's mode asks for.
+@derive(Eq, Show)
+pub struct Client {
+    pub user_agent: Option<UserAgent> = .None
+    pub os: Option<Os> = .None
+    pub device: Option<Device> = .None
+}
+
+priv fn with_version(family: str, version: str) -> str {
+    if version.is_empty() { family.clone() } else { "$family $version" }
+}
+
+priv fn version_string(major: str, rest: Vec<str>) -> str {
+    let out = major.clone()
+    for part in rest {
+        if !part.is_empty() {
+            out.push(".")
+            out.push(part)
+        }
+    }
+    out
+}

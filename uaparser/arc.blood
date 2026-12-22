@@ -1,0 +1,75 @@
+/// The adaptive replacement cache uap-go takes from hashicorp/golang-lru.
+namespace uaparser
+
+/// A fixed-size cache of the fields found for each user agent string. It balances recency against
+/// frequency, so a burst of new user agents does not push out the ones that keep coming back.
+priv struct ArcCache {
+    priv size: u64
+    /// How much of `size` the recent entries should get.
+    priv target: u64 = 0
+    priv recent: cache.Lru<str, Vec<str>>
+    priv frequent: cache.Lru<str, Vec<str>>
+    /// Keys lately evicted from `recent` and from `frequent`.
+    priv recent_ghosts: cache.Lru<str, ()>
+    priv frequent_ghosts: cache.Lru<str, ()>
+}
+
+/// `size` must be between 1 and `cache.MAX_ENTRIES`.
+priv fn arc_new(size: u64) -> ArcCache fails { cache.Error } {
+    ArcCache {
+        size,
+        recent: cache.Lru.new<str, Vec<str>>(size)?,
+        frequent: cache.Lru.new<str, Vec<str>>(size)?,
+        recent_ghosts: cache.Lru.new<str, ()>(size)?,
+        frequent_ghosts: cache.Lru.new<str, ()>(size)?,
+    }
+}
+
+priv fn arc_len(c: ArcCache) -> u64 { c.recent.len() + c.frequent.len() }
+
+/// Look `key` up. A second use moves it from the recent to the frequent entries.
+priv fn arc_get(mut c: ArcCache, key: str) -> Option<Vec<str>> {
+    let .Some(value) = c.recent.remove(key) else { return c.frequent.get(key) }
+    let _ = c.frequent.put(key.clone(), value.clone())
+    .Some(value)
+}
+
+priv fn arc_add(mut c: ArcCache, key: str, move value: Vec<str>) {
+    if c.recent.remove(key) is .Some(_) || c.frequent.contains(key) {
+        let _ = c.frequent.put(key.clone(), move value)
+        return
+    }
+    let recent_ghosts = c.recent_ghosts.len()
+    let frequent_ghosts = c.frequent_ghosts.len()
+    let full = arc_len(c) >= c.size
+    if c.recent_ghosts.contains(key) {
+        let step = std.num.max(frequent_ghosts / recent_ghosts, 1)
+        c.target = std.num.min(c.target + step, c.size)
+        if full { arc_evict(mut c, false) }
+        let _ = c.recent_ghosts.remove(key)
+        let _ = c.frequent.put(key.clone(), move value)
+        return
+    }
+    if c.frequent_ghosts.contains(key) {
+        let step = std.num.max(recent_ghosts / frequent_ghosts, 1)
+        c.target = if step >= c.target { 0 } else { c.target - step }
+        if full { arc_evict(mut c, true) }
+        let _ = c.frequent_ghosts.remove(key)
+        let _ = c.frequent.put(key.clone(), move value)
+        return
+    }
+    if full { arc_evict(mut c, false) }
+    if c.recent_ghosts.len() > c.size - c.target { let _ = c.recent_ghosts.pop_lru() }
+    if c.frequent_ghosts.len() > c.target { let _ = c.frequent_ghosts.pop_lru() }
+    let _ = c.recent.put(key.clone(), move value)
+}
+
+/// Evict from whichever side is over its share, remembering the key as a ghost.
+priv fn arc_evict(mut c: ArcCache, frequent_ghost: bool) {
+    let recent = c.recent.len()
+    if recent > 0 && (recent > c.target || (recent == c.target && frequent_ghost)) {
+        if c.recent.pop_lru() is .Some((key, _)) { let _ = c.recent_ghosts.put(key, ()) }
+    } else if c.frequent.pop_lru() is .Some((key, _)) {
+        let _ = c.frequent_ghosts.put(key, ())
+    }
+}

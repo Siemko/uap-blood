@@ -1,0 +1,152 @@
+/// Tests for the parts uap-go gets from Go's `regexp`, `strings`, `yaml` and golang-lru.
+namespace uaparser
+
+priv fn found(pattern: str, line: str) -> str {
+    match (try compile_regex("", pattern)) {
+        .Ok(m) => match m.captures(line) {
+            .Some(c) => c.text(line, 0) ?? "",
+            .None => "no match",
+        },
+        .Err(e) => std.text.show(e),
+    }
+}
+
+test "Perl classes and word boundaries are ASCII only" {
+    assert found(r"\d+", "٣7") == "7"
+    assert found(r"\w+", "éa_1é") == "a_1"
+    assert found(r"\s", "a\u{b}\u{a0} b") == " "
+    assert found(r"\bfoo\b", "éfooé") == "foo"
+    assert found(r"\bfoo\b", "afoo") == "no match"
+    assert found(r"[^\d.]+", "1.2ab3") == "ab"
+    assert found(r"[\W\d]+", "ab-1c") == "-1"
+}
+
+test "class syntax that only Go reads literally" {
+    assert found("[[a]+", "x[a[y") == "[a["
+    assert found("[a&&b]+", "x&b&a") == "&b&a"
+    assert found("[ --/]+", "a-/.b") == "-/"
+    assert found("[]a]+", "x]a]") == "]a]"
+    assert found("[a-]+", "x-a-") == "-a-"
+    assert found("[[:digit:]_]+", "a1_2") == "1_2"
+    assert found(r"[\[\]]+", "a[]b") == "[]"
+}
+
+test "alternatives prefer the leftmost, then the first" {
+    assert found("a|ab", "xab") == "a"
+    assert found(".{2}", "éab") == "éa"
+}
+
+test "flags apply to the whole pattern" {
+    let m = compile_regex("i", "(chrome)|x")?
+    assert m.captures("CHROME") is .Some(_)
+    assert m.captures("X") is .Some(_)
+}
+
+test "a pattern that does not compile is an error" {
+    let defs = RegexDefinitions.parse("os_parsers:\n  - regex: '(a'\n")?
+    let refused = match (try Parser.new(Options { definitions: .Some(defs) })) {
+        .Ok(p) => { Parser.close(move p); false },
+        .Err(e) => e is .Regex { .. },
+    }
+    assert refused
+}
+
+test "trimming reaches Unicode white space" {
+    assert trim_space(" \u{a0}\u{3000}a b\u{2003}\n") == "a b"
+    assert trim_space(" \t") == ""
+}
+
+test "definitions keep quoted text, and null is empty" {
+    let defs = RegexDefinitions.parse("user_agent_parsers:\n  - regex: 'x'\n    family_replacement: 12\n    v1_replacement:\n")?
+    assert defs.ua.len() == 1 && defs.os.is_empty() && defs.device.is_empty()
+    assert defs.ua[0].family_replacement == "12" && defs.ua[0].v1_replacement == ""
+    assert RegexDefinitions.parse("")? == RegexDefinitions {}
+    assert (try RegexDefinitions.parse("[1]")) is .Err(_)
+    assert (try RegexDefinitions.parse("os_parsers: 3")) is .Err(_)
+}
+
+test "without definitions everything is Other" {
+    let p = Parser.new(Options { definitions: .Some(RegexDefinitions {}) })?
+    let ua = p.parse_user_agent("Chrome/1")
+    let os = p.parse_os("Chrome/1")
+    let device = p.parse_device("Chrome/1")
+    p.close()
+    assert ua == UserAgent { family: "Other" }
+    assert os == Os { family: "Other" }
+    assert device == Device { family: "Other" }
+}
+
+test "mode picks the lookups" {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let p = Parser.new(Options { mode: LOOKUP_OS })?
+        let client = p.parse("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        p.close()
+        assert client.user_agent is .None && client.device is .None
+        assert client.os == .Some(Os { family: "Windows", major: "10" })
+    }
+}
+
+test "text forms" {
+    let ua = UserAgent { family: "Chrome", major: "120", minor: "0" }
+    assert ua.to_string() == "Chrome 120.0"
+    assert UserAgent { family: "Other" }.to_string() == "Other"
+    let os = Os { family: "BlackBerry OS", major: "4", minor: "6", patch: "0", patch_minor: "167" }
+    assert os.to_string() == "BlackBerry OS 4.6.0.167" && os.to_version_string() == "4.6.0.167"
+    assert Device { family: "iPhone" }.to_string() == "iPhone"
+}
+
+test "deprecated constructors" {
+    provide { std.sys.Host } {
+        let a = new_from_saved()?
+        defer Parser.close(move a)
+        let b = new_from_bytes("os_parsers:\n  - regex: 'Zed'\n    os_replacement: 'Zed'\n")?
+        defer Parser.close(move b)
+        let c = new_with_options("uap-core/regexes.yaml", LOOKUP_OS, 1, -3, false, false, 8)?
+        defer Parser.close(move c)
+        let threshold = c.config.misses_threshold
+        let position = c.config.match_idx_not_ok
+        let zed = b.parse_os("Zed 1").family.clone()
+        assert a.parse_os("Zed 1").family == "Other" && zed == "Zed"
+        assert threshold == MIN_MISSES_THRESHOLD && position == 0
+    }
+}
+
+test "embedded definitions match the submodule" {
+    provide { std.sys.Host } {
+        let core = RegexDefinitions.parse(std.sys.Fs.read_text("uap-core/regexes.yaml")?)?
+        assert RegexDefinitions.embedded()? == core
+    }
+}
+
+test "a scan does not evict what the ARC cache saw twice" {
+    let c = arc_new(4)?
+    arc_add(mut c, "hot", ["1"])
+    assert arc_get(mut c, "hot") == .Some(["1"])
+    for i in 0..20 { arc_add(mut c, "cold$i", ["0"]) }
+    assert arc_len(c) == 4
+    assert arc_get(mut c, "hot") == .Some(["1"])
+    assert arc_get(mut c, "cold0") is .None
+}
+
+test "a key that returns after eviction raises the recent share" {
+    let c = arc_new(2)?
+    arc_add(mut c, "a", ["a"])
+    let _ = arc_get(mut c, "a")
+    arc_add(mut c, "b", ["b"])
+    arc_add(mut c, "c", ["c"])
+    assert arc_get(mut c, "b") is .None && c.target == 0
+    arc_add(mut c, "b", ["b"])
+    assert c.target == 1 && arc_len(c) == 2
+    assert arc_get(mut c, "b") == .Some(["b"])
+}
+
+test "the README example" {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let parser = Parser.new(Options {})?
+        defer Parser.close(move parser)
+        let client = parser.parse("Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_3; en-us; Silk/1.1.0-80) AppleWebKit/533.16 (KHTML, like Gecko) Version/5.0 Safari/533.16 Silk-Accelerated=true")
+        assert client.user_agent == .Some(UserAgent { family: "Amazon Silk", major: "1", minor: "1", patch: "0-80" })
+        assert client.os == .Some(Os { family: "Android" })
+        assert client.device == .Some(Device { family: "Kindle", brand: "Amazon", model: "Kindle" })
+    }
+}

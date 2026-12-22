@@ -1,0 +1,169 @@
+namespace uap_bench
+
+@derive(Eq)
+priv struct Usage {}
+
+priv fn new_parser(definitions: uaparser.RegexDefinitions, cache_size: i64) -> uaparser.Parser fails { uaparser.Error } {
+    uaparser.Parser.new(uaparser.Options { definitions: .Some(definitions.clone()), cache_size })?
+}
+
+/// The user agents of uap-go's `benchmark_test.go`.
+priv fn uas() -> Vec<str> {
+    [
+        "Mozilla/5.0 (Windows NT 6.0; rv:2.0b6pre) Gecko/20100907 Firefox/4.0b6pre",
+        "Mozilla/5.0 (Windows NT 5.2; rv:2.0.1) Gecko/20100101 Firefox/4.0.1",
+        "Mozilla/5.0 (Windows NT 6.0; rv:2.0b6pre) Gecko/20100907 Firefox/4.0b6pre",
+        "Mozilla/5.0 (Windows NT 5.2; rv:2.1.1) Gecko/ Firefox/5.0.1",
+        "Mozilla/5.0 (Windows; U; Windows NT 6.1; fr; rv:1.9.2.8) Gecko/20100722 Firefox 3.6.8 GTB7.1",
+        "Mozilla/5.0 (Windows NT 5.2; rv:2.0.1) Gecko Firefox/5.0.1",
+        "Mozilla/5.0 (Android; Linux armv7l; rv:2.0b6pre) Gecko/20100907 Firefox/4.0b6pre Fennec/2.0b1pre",
+        "Mozilla/5.0 (X11; U; Linux x86_64; en-US; rv:1.9.1.8) Gecko/20100408 Thunderbird/3.0.3",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.5; rv:2.0.1) Gecko/20100101 Firefox/4.0.1 SeaMonkey/2.1.1",
+        "ACS-NF\t3.0\tACS-NF/3.0 NEC-c616/001.00",
+        "BlackBerry7730\t3.7.1\tBlackBerry7730/3.7.1 UP.Link/5.1.2.5",
+        "Galeon\t1.3.18\tMozilla/5.0 (X11; U; Linux i686; en-US; rv:1.7.3) Gecko/20041020 Galeon/1.3.18",
+        "Opera/9.80 (J2ME/MIDP; Opera Mini/7.1.32052/35.5706; U; id) Presto/2.8.119 Version/11.10",
+    ]
+}
+
+/// Ask for all three answers on the calling thread.
+priv fn parse_direct(p: uaparser.Parser, line: str) -> u64 {
+    p.parse_user_agent(line).family.len() + p.parse_os(line).family.len() + p.parse_device(line).family.len()
+}
+
+/// The generator both languages use to pick lines.
+@overflow(wrap)
+priv fn next_random(mut x: u64) -> u64 {
+    x = x * 6364136223846793005 + 1442695040888963407
+    x >> 33
+}
+
+priv fn direct_all(p: uaparser.Parser, lines: Vec<str>) -> u64 {
+    let sum: u64 = 0
+    for line in lines { sum += parse_direct(p, line) }
+    sum
+}
+
+/// Run `workload`, returning how many operations it did and how long they took.
+priv fn measure(
+    workload: str,
+    definitions: uaparser.RegexDefinitions,
+    lines: Vec<str>,
+) -> (u64, u64) needs { std.tasks.Tasks, std.Log } fails { Usage, uaparser.Error } {
+    let sum: u64 = 0
+    if workload == "new" {
+        let start = std.perf.now_ns()
+        for _i in 0..20 { new_parser(definitions, 1024)?.close() }
+        return (20, std.perf.now_ns() - start)
+    }
+    let size: i64 = match workload {
+        "cold" | "cold-parse" | "cold-16" => 1,
+        "hot" | "parser" | "parser-with-options" | "cache-1024" => 1024,
+        "cache-2048" => 2048,
+        "cache-3072" => 3072,
+        "cache-4096" => 4096,
+        _ => fail Usage {},
+    }
+    let p = if workload == "parser-with-options" {
+        uaparser.Parser.new(uaparser.Options {
+            definitions: .Some(definitions.clone()),
+            mode: uaparser.LOOKUP_OS | uaparser.LOOKUP_USER_AGENT,
+            match_idx_not_ok: 20,
+            use_sort: true,
+            misses_threshold: 100,
+            debug: true,
+            cache_size: 1024,
+        })?
+    } else {
+        new_parser(definitions, size)?
+    }
+    defer uaparser.Parser.close(move p)
+    let sample = uas()
+    let ops: u64 = lines.len()
+    let passes: u64 = 5
+    let start = std.perf.now_ns()
+    if workload == "cold" {
+        ops *= passes
+        for _i in 0..passes { sum += direct_all(p, lines) }
+    } else if workload == "cold-parse" {
+        ops *= passes
+        for _i in 0..passes {
+            for line in lines {
+                if p.parse(line).user_agent is .Some(_) { sum += 1 }
+            }
+        }
+    } else if workload == "cold-16" {
+        let ids: Vec<u64> = []
+        for i in 0..16 { ids.push(i) }
+        for n in std.tasks.par_map(ids, { _ => direct_all(p, lines) }) { sum += n }
+        ops *= 16
+    } else if workload == "hot" {
+        ops = 20_000_000
+        for i in 0..ops { sum += parse_direct(p, sample[i % sample.len()]) }
+    } else if workload == "parser" || workload == "parser-with-options" {
+        ops = 2_000_000
+        for i in 0..ops { if p.parse(sample[i % sample.len()]).user_agent is .Some(_) { sum += 1 } }
+    } else {
+        ops = 100_000
+        let x: u64 = 1
+        for _i in 0..ops {
+            if p.parse(lines[next_random(mut x) % lines.len()]).user_agent is .Some(_) { sum += 1 }
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    let _ = sum.black_box()
+    (ops, elapsed)
+}
+
+/// Every field for every line, tab separated.
+priv fn dump(definitions: uaparser.RegexDefinitions, lines: Vec<str>) -> std.bytes.Bytes fails { uaparser.Error } {
+    let out = std.bytes.Bytes.new()
+    let p = new_parser(definitions, 1024)?
+    defer uaparser.Parser.close(move p)
+    for line in lines {
+        let ua = p.parse_user_agent(line)
+        let os = p.parse_os(line)
+        let d = p.parse_device(line)
+        out.push_str("${ua.family}\t${ua.major}\t${ua.minor}\t${ua.patch}\t")
+        out.push_str("${os.family}\t${os.major}\t${os.minor}\t${os.patch}\t${os.patch_minor}\t")
+        out.push_str("${d.family}\t${d.brand}\t${d.model}\t${ua.to_string()}\t${os.to_string()}\n")
+    }
+    out
+}
+
+priv fn run(args: Vec<str>) needs {
+    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Log
+} fails { std.sys.IoError, std.Malformed, uaparser.Error, Usage } {
+    if args.len() < 2 { fail Usage {} }
+    let definitions = uaparser.RegexDefinitions.parse(std.sys.Fs.read_text("uap-core/regexes.yaml")?)?
+    let lines = std.sys.Fs.read_text(args[1])?.lines()
+    if args[0] == "dump" {
+        std.sys.Stdio.write_out(dump(definitions, lines)?)?
+    } else {
+        let (ops, elapsed) = measure(args[0], definitions, lines)?
+        std.sys.Stdio.write_out("${elapsed / ops}\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        try { run(std.os.args())?; 0 } catch {
+            Usage {} => {
+                std.sys.Stdio.eprintln("Usage: uap_bench dump|WORKLOAD FILE")
+                2
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Failed to read or write $path")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("The input is not UTF-8 at byte $at")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("Failed to build a parser: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}

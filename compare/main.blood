@@ -1,0 +1,98 @@
+namespace uap_compare
+
+priv const USAGE: str = "Usage: uap_compare [old|new|both] [concurrency level]\n"
+
+/// One pass over the sample file.
+@derive(Copy)
+pub struct Run { pub lines: u64, pub elapsed_ns: u64 }
+
+/// Parse every line, timing only the parser.
+pub fn run_test(p: uaparser.Parser, lines: Vec<str>) -> Run needs { std.tasks.Tasks, std.Log } {
+    let elapsed_ns: u64 = 0
+    for line in lines {
+        let start = std.perf.now_ns()
+        let _ = p.parse(line)
+        elapsed_ns += std.perf.now_ns() - start
+    }
+    Run { lines: lines.len(), elapsed_ns }
+}
+
+/// The summary line for one pass.
+pub fn Run.report(r: Run) -> str {
+    let micros = r.elapsed_ns / 1000
+    let average = if r.lines == 0 { 0 } else { r.elapsed_ns / r.lines }
+    "Processed lines: ${r.lines}. Test took ${micros / 1000} ms, average took $average ns\n"
+}
+
+/// The parser `test.go` calls new: no device lookup, and patterns sorted by use.
+priv fn new_options(definitions: uaparser.RegexDefinitions) -> uaparser.Options {
+    uaparser.Options {
+        definitions: .Some(definitions.clone()),
+        mode: uaparser.LOOKUP_OS | uaparser.LOOKUP_USER_AGENT,
+        match_idx_not_ok: 20,
+        use_sort: true,
+        misses_threshold: 100,
+        debug: true,
+        cache_size: 1024,
+    }
+}
+
+/// Build a parser and run `level` passes with it, all at once or one after the other.
+priv fn compare(
+    title: str,
+    move options: uaparser.Options,
+    lines: Vec<str>,
+    level: u64,
+    at_once: bool,
+) needs { std.sys.Stdio, std.tasks.Tasks, std.Log } fails { std.sys.IoError, uaparser.Error } {
+    std.sys.Stdio.write_out("Running $title version of uap...\n")?
+    let p = uaparser.Parser.new(move options)?
+    defer uaparser.Parser.close(move p)
+    let ids: Vec<u64> = []
+    for i in 0..level { ids.push(i) }
+    let runs: Vec<Run> = []
+    if at_once {
+        runs = std.tasks.par_map(ids, { _ => run_test(p, lines) })
+    } else {
+        for _i in ids { runs.push(run_test(p, lines)) }
+    }
+    for r in runs { std.sys.Stdio.write_out(r.report())? }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Log
+} fails { std.sys.IoError, std.Malformed, uaparser.Error } {
+    let known = args.len() >= 2 && (args[0] == "old" || args[0] == "new" || args[0] == "both")
+    let level = if known { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    if level == 0 {
+        std.sys.Stdio.write_out(USAGE)?
+        return 2
+    }
+    let definitions = uaparser.RegexDefinitions.parse(std.sys.Fs.read_text("uap-core/regexes.yaml")?)?
+    let lines = std.sys.Fs.read_text("uas")?.lines()
+    let both = args[0] == "both"
+    if args[0] != "old" { compare("new", new_options(definitions), lines, level, !both)? }
+    if args[0] != "new" {
+        compare("old", uaparser.Options { definitions: .Some(definitions.clone()) }, lines, level, !both)?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Failed to read or write $path")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("The input is not UTF-8 at byte $at")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("Failed to build a parser: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}
