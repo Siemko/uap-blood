@@ -25,6 +25,7 @@ jobs:
       - name: Embedded definitions are up to date
         run: ./build.sh && git diff --exit-code uaparser/yaml.blood
 
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test --release
       - run: blood test --tsan --timeout 900

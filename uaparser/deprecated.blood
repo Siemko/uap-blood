@@ -1,17 +1,18 @@
 /// uap-go's older constructors, kept so that its callers can move over one for one.
 namespace uaparser
 
-/// Deprecated: use [[Parser.new]] with [[Options]].
+/// Deprecated: use [[Parser.new]] with [[Options]]. uap-go takes the path of the regex file; this
+/// takes its text, so that the package needs no access to files.
 pub fn new_with_options(
-    regex_file: str,
+    regex_text: str,
     mode: u64,
     threshold: u64,
     top_cnt: i64,
     use_sort: bool,
     debug_mode: bool,
     cache_size: i64,
-) -> Parser needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
-    let definitions = RegexDefinitions.parse(std.sys.Fs.read_text(regex_file)?)?
+) -> Parser fails { Error } {
+    let definitions = RegexDefinitions.parse(regex_text)?
     Parser.new(Options {
         definitions: .Some(definitions),
         mode,

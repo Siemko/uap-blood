@@ -2,6 +2,8 @@
 /// ua-parser/uap-go and driven by the uap-core regex definitions.
 Package {
     name: "uaparser"
-    version: "0.1.0"
+    version: "0.1.1"
+    caps: [.Scheduler]
+    test_caps: [.Fs, .Scheduler]
     deps: [Dep { name: "regex", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "cache", source: .Blood }]
 }

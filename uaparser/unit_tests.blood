@@ -101,7 +101,7 @@ test "deprecated constructors" {
         defer Parser.close(move a)
         let b = new_from_bytes("os_parsers:\n  - regex: 'Zed'\n    os_replacement: 'Zed'\n")?
         defer Parser.close(move b)
-        let c = new_with_options("uap-core/regexes.yaml", LOOKUP_OS, 1, -3, false, false, 8)?
+        let c = new_with_options(std.sys.Fs.read_text("uap-core/regexes.yaml")?, LOOKUP_OS, 1, -3, false, false, 8)?
         defer Parser.close(move c)
         let threshold = c.config.misses_threshold
         let position = c.config.match_idx_not_ok

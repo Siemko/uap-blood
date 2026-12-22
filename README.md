@@ -10,7 +10,7 @@ Blood is pre-alpha. This was built and tested with Blood 0.0.19 on macOS arm64.
 ## Use
 
 ```sh
-blood pkg add github:Siemko/uap-blood@v0.1.0 --name uaparser --path uaparser
+blood pkg add github:Siemko/uap-blood@v0.1.1 --name uaparser --path uaparser --caps .Scheduler
 ```
 
 ```blood
@@ -29,6 +29,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, uaparser.Error } 
 ```
 
 `parse_user_agent`, `parse_os` and `parse_device` answer one question each and need no services.
+`.Scheduler` lets `parse` run the three side by side; the package can't reach files or the network.
 Tasks can share one parser by borrowing it.
 
 ## From uap-go
@@ -49,6 +50,7 @@ What differs:
   Roku players as Mac OS X. This port keeps the pattern. With definitions read from uap-core's
   `regexes.yaml`, the two agree.
 - **Errors.** A bad pattern fails `Error.Regex` instead of panicking.
+- **`new_with_options`** takes the text of the regex file instead of its path.
 - **Closing.** A parser owns mutexes, so Blood makes you `close` it.
 - **Debug output.** `debug` logs sorts through `std.Log` instead of printing to stdout.
 - **Sorting.** Patterns that matched equally often keep their uap-core order. In uap-go their order is unspecified.
@@ -57,6 +59,7 @@ What differs:
 
 ```sh
 git submodule update --init
+blood pkg fetch
 blood check && blood test --release
 ```
 

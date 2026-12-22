@@ -3,5 +3,5 @@ Package {
     name: "uap_bench"
     version: "0.1.0"
     entry: "uap_bench.main"
-    deps: [Dep { name: "uaparser" }]
+    deps: [Dep { name: "uaparser", caps: [.Scheduler] }]
 }
