@@ -124,11 +124,33 @@ priv fn wait_briefly(cache: Mutex<Vec<ArcCache>>) {
     for _i in 0..SPINS { if !cache.is_locked() { return } }
 }
 
-/// The cache reads both ends of a hash, so spread it out.
+/// A hash for the caches, like wyhash. `std.Hash` reads eight bytes at a time, and user agents are
+/// long.
 @overflow(wrap)
 priv fn line_hash(line: str) -> u64 {
-    let hash = std.Hash.hash(line) * 0x9e37_79b9_7f4a_7c15
-    hash ^ (hash >> 32)
+    let d: [u8] = line
+    let n = d.len()
+    if n < 16 { return blend(std.Hash.hash(line), n) }
+    let a = n
+    let b: u64 = 0x589965cc75374cc3
+    let at: u64 = 0
+    while at + 32 <= n {
+        a = blend(std.bytes.load_u64_le(d, at) ^ a, std.bytes.load_u64_le(d, at + 8))
+        b = blend(std.bytes.load_u64_le(d, at + 16) ^ b, std.bytes.load_u64_le(d, at + 24))
+        at += 32
+    }
+    if at + 16 <= n { a = blend(std.bytes.load_u64_le(d, at) ^ a, std.bytes.load_u64_le(d, at + 8)) }
+    // The last bytes, some of them again.
+    b = blend(std.bytes.load_u64_le(d, n - 16) ^ b, std.bytes.load_u64_le(d, n - 8))
+    blend(a, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn blend(a: u64, b: u64) -> u64 {
+    let x = a ^ 0x2d358dccaa6c78a5
+    let y = b ^ 0x8bb84b93962eacc9
+    x.mul_hi(y) ^ (x * y)
 }
 
 /// The fields of the first rule whose family is not empty. When there is none the family is
