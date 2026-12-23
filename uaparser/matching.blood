@@ -94,13 +94,7 @@ priv fn close_rule_set(move set: RuleSet) {
 
 /// The fields for `line`, from the cache when it was asked for before.
 priv fn lookup(set: RuleSet, line: str, config: Config) -> Fields {
-    if cached(set, line) is .Some(hit) { return hit }
-    search_and_keep(set, line, config)
-}
-
-priv fn cached(set: RuleSet, line: str) -> Option<Fields> { set.cache.with { mut c => arc_get(mut c[0], line) } }
-
-priv fn search_and_keep(set: RuleSet, line: str, config: Config) -> Fields {
+    if set.cache.with({ mut c => arc_get(mut c[0], line) }) is .Some(hit) { return hit }
     let found = find_fields(set, line, config)
     while found.len() < 5 { found.push("") }
     let fields = Fields {
@@ -131,11 +125,15 @@ priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
             }
         }
     } else {
-        for i in 0..set.rules.len() {
-            if !is_candidate(wanted, i) { continue }
-            if apply_rule(set, i, line, mut scratch, mut fields) {
-                note_position(set, i, config)
-                return fields
+        for word in 0..wanted.len() {
+            let left = wanted[word]
+            while left != 0 {
+                let i = word * 64 + left.trailing_zeros()
+                left = left & (left - 1)
+                if apply_rule(set, i, line, mut scratch, mut fields) {
+                    note_position(set, i, config)
+                    return fields
+                }
             }
         }
     }

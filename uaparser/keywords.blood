@@ -7,7 +7,8 @@ priv struct Keywords {
     /// The column of each byte in `next`; bytes no keyword has share column zero.
     priv columns: Vec<u8>
     priv width: u64
-    /// `next[state * width + column]`, with every fallback already followed.
+    /// `next[state + column]`, with every fallback already followed. A state is the start of its
+    /// row, and has [[HAS_WORDS]] added when a word ends there.
     priv next: Vec<u32>
     /// Where each state's groups start in `groups`, with one entry more than there are states.
     priv found: Vec<u32>
@@ -20,8 +21,15 @@ priv struct Keywords {
     priv always: Vec<u64>
 }
 
+priv const HAS_WORDS: u32 = 1 << 31
+
+/// A group that more rules than this have is dropped from those that have another one: it rules
+/// out little, and finding it means visiting all of them.
+priv const COMMON: u64 = 40
+
 /// Build the automaton. A rule is worth trying once each of its groups has a word in the line.
-priv fn keywords_new(rules: Vec<Vec<Vec<str>>>) -> Keywords {
+priv fn keywords_new(all: Vec<Vec<Vec<str>>>) -> Keywords {
+    let rules = without_common(all)
     let columns: Vec<u8> = Vec.filled(256, 0u8)
     let width: u64 = 1
     let always: Vec<u64> = Vec.filled(rules.len() / 64 + 1, 0u64)
@@ -87,7 +95,38 @@ priv fn keywords_new(rules: Vec<Vec<Vec<str>>>) -> Keywords {
         for g in state { groups.push(g) }
         found.push(groups.len().to_u32())
     }
+    for i in 0..next.len() {
+        let state = next[i]
+        let words = found[state.to_u64()] != found[state.to_u64() + 1]
+        next[i] = state * width.to_u32() + (if words { HAS_WORDS } else { 0 })
+    }
     Keywords { columns, width, next, found, groups, owner, needs, always }
+}
+
+priv fn without_common(rules: Vec<Vec<Vec<str>>>) -> Vec<Vec<Vec<str>>> {
+    let uses: Map<str, u64> = Map.new()
+    for rule in rules {
+        for group in rule {
+            let key = group_key(group)
+            let _ = uses.insert(key.clone(), (uses.get(key) ?? 0) + 1)
+        }
+    }
+    let out: Vec<Vec<Vec<str>>> = Vec.with_capacity(rules.len())
+    for rule in rules {
+        let kept: Vec<Vec<str>> = []
+        for group in rule {
+            if kept.len() < 255 && (uses.get(group_key(group)) ?? 0) <= COMMON { kept.push(group.clone()) }
+        }
+        if kept.is_empty() && !rule.is_empty() { kept.push(rule[0].clone()) }
+        out.push(kept)
+    }
+    out
+}
+
+priv fn group_key(group: Vec<str>) -> str {
+    let key = ""
+    for word in group { key.push("$word\n") }
+    key
 }
 
 /// The rules worth trying on `line`, as a bit set.
@@ -97,18 +136,24 @@ priv fn candidates(k: Keywords, line: str) -> Vec<u64> {
     let seen: Vec<u64> = Vec.filled(k.owner.len() / 64 + 1, 0u64)
     let state: u64 = 0
     for i in 0..line.len() {
-        state = k.next[state * k.width + k.columns[line.byte(i).to_u64()].to_u64()].to_u64()
-        for n in k.found[state].to_u64()..k.found[state + 1].to_u64() {
-            let g = k.groups[n].to_u64()
-            let bit = 1u64 << (g % 64)
-            if seen[g / 64] & bit != 0 { continue }
-            seen[g / 64] = seen[g / 64] | bit
-            let r = k.owner[g].to_u64()
-            missing[r] = missing[r] - 1
-            if missing[r] == 0 { wanted[r / 64] = wanted[r / 64] | (1u64 << (r % 64)) }
-        }
+        let to = k.next[state + k.columns[line.byte(i).to_u64()].to_u64()]
+        state = (to & (HAS_WORDS - 1)).to_u64()
+        if to & HAS_WORDS != 0 { note_words(k, state / k.width, mut wanted, mut missing, mut seen) }
     }
     wanted
+}
+
+/// Count the groups that have a word ending in `state`, once each.
+priv fn note_words(k: Keywords, state: u64, mut wanted: Vec<u64>, mut missing: Vec<u8>, mut seen: Vec<u64>) {
+    for n in k.found[state].to_u64()..k.found[state + 1].to_u64() {
+        let g = k.groups[n].to_u64()
+        let bit = 1u64 << (g % 64)
+        if seen[g / 64] & bit != 0 { continue }
+        seen[g / 64] = seen[g / 64] | bit
+        let r = k.owner[g].to_u64()
+        missing[r] = missing[r] - 1
+        if missing[r] == 0 { wanted[r / 64] = wanted[r / 64] | (1u64 << (r % 64)) }
+    }
 }
 
 priv fn is_candidate(wanted: Vec<u64>, rule: u64) -> bool { (wanted[rule / 64] >> (rule % 64)) & 1 == 1 }

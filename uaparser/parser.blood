@@ -113,31 +113,14 @@ pub fn Parser.close(move p: Parser) {
     close_rule_set(move device_rules)
 }
 
-/// Run every lookup the parser's mode asks for. Those the cache can't answer run side by side.
-pub fn Parser.parse(p: Parser, line: str) -> Client needs { std.tasks.Tasks, std.Log } {
-    let want_ua = (p.config.mode & LOOKUP_USER_AGENT) != 0
-    let want_os = (p.config.mode & LOOKUP_OS) != 0
-    let want_device = (p.config.mode & LOOKUP_DEVICE) != 0
-    let ua: Option<Fields> = if want_ua { cached(p.ua_rules, line) } else { .None }
-    let os: Option<Fields> = if want_os { cached(p.os_rules, line) } else { .None }
-    let device: Option<Fields> = if want_device { cached(p.device_rules, line) } else { .None }
-    let missing = (want_ua && ua is .None) || (want_os && os is .None) || (want_device && device is .None)
-    if missing {
-        let (found_ua, found_os, found_device) = all {
-            search_if(p.ua_rules, line, p.config, want_ua && ua is .None),
-            search_if(p.os_rules, line, p.config, want_os && os is .None),
-            search_if(p.device_rules, line, p.config, want_device && device is .None),
-        }
-        if found_ua is .Some(_) { ua = move found_ua }
-        if found_os is .Some(_) { os = move found_os }
-        if found_device is .Some(_) { device = move found_device }
-    }
+/// Run every lookup the parser's mode asks for.
+pub fn Parser.parse(p: Parser, line: str) -> Client needs { std.Log } {
+    let client = Client {}
+    if (p.config.mode & LOOKUP_USER_AGENT) != 0 { client.user_agent = .Some(p.parse_user_agent(line)) }
+    if (p.config.mode & LOOKUP_OS) != 0 { client.os = .Some(p.parse_os(line)) }
+    if (p.config.mode & LOOKUP_DEVICE) != 0 { client.device = .Some(p.parse_device(line)) }
     if p.config.use_sort { check_and_sort(p) }
-    Client { user_agent: ua.map(user_agent_of), os: os.map(os_of), device: device.map(device_of) }
-}
-
-priv fn search_if(set: RuleSet, line: str, config: Config, wanted: bool) -> Option<Fields> {
-    if wanted { .Some(search_and_keep(set, line, config)) } else { .None }
+    client
 }
 
 /// The browser `line` names, with family `Other` when no pattern matches.

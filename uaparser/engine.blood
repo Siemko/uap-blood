@@ -33,22 +33,29 @@ priv const MAX_LINE: u64 = 2000
 priv fn search(s: Steps, p: Program, line: [u8], mut w: Scratch) -> bool {
     w.slots.clear()
     for _i in 0..p.groups * 2 { w.slots.push(NO_STEP) }
-    w.passed.clear()
-    for _i in 0..(p.marks.to_u64() * (line.len() + 1)) / 64 + 1 { w.passed.push(0) }
+    let words = (p.marks.to_u64() * (line.len() + 1)) / 64 + 1
+    for i in 0..std.num.min(words, w.passed.len()) { w.passed[i] = 0 }
+    while w.passed.len() < words { w.passed.push(0) }
     w.retries.clear()
     let first = s.firsts[p.start.to_u64()]
-    let anchored = s.steps[p.start.to_u64()] is .Start { .. }
-    let last = if anchored { 0 } else { line.len() }
-    for at in 0..last + 1 {
-        if !can_start(first, line, at) { continue }
-        if at < line.len() && (line[at] & 0xc0) == 0x80 { continue }
-        if attempt(s, p.start, line, at, mut w) is .Some(end) {
-            w.slots[0] = at.to_u32()
-            w.slots[1] = end.to_u32()
-            return true
+    let set = first.ascii
+    if !(s.steps[p.start.to_u64()] is .Start { .. }) {
+        for at in 0..line.len() {
+            let b = line[at]
+            // A match can't start inside a character.
+            let fits = if b < 128 { holds_ascii(set, b) } else { set.wide != 0 && b >= 0xc0 }
+            if fits && matches_at(s, p, line, at, mut w) { return true }
         }
+        return first.empty && matches_at(s, p, line, line.len(), mut w)
     }
-    false
+    can_start(first, line, 0) && matches_at(s, p, line, 0, mut w)
+}
+
+priv fn matches_at(s: Steps, p: Program, line: [u8], at: u64, mut w: Scratch) -> bool {
+    let .Some(end) = attempt(s, p.start, line, at, mut w) else { return false }
+    w.slots[0] = at.to_u32()
+    w.slots[1] = end.to_u32()
+    true
 }
 
 @inline(always)
