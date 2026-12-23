@@ -1,5 +1,26 @@
-/// The adaptive replacement cache uap-go takes from hashicorp/golang-lru.
+/// The adaptive replacement cache uap-go takes from hashicorp/golang-lru, over a single hash table.
 namespace uaparser
+
+/// The lists an entry can be in. A ghost is an entry evicted lately, kept without its answer.
+priv const RECENT: u64 = 0
+priv const FREQUENT: u64 = 1
+priv const RECENT_GHOSTS: u64 = 2
+priv const FREQUENT_GHOSTS: u64 = 3
+
+@derive(Copy)
+priv struct Link {
+    priv hash: u64 = 0
+    priv newer: u32 = NO_STEP
+    priv older: u32 = NO_STEP
+    priv list: u64 = 0
+}
+
+@derive(Copy)
+priv struct Ends {
+    priv newest: u32 = NO_STEP
+    priv oldest: u32 = NO_STEP
+    priv len: u64 = 0
+}
 
 /// A fixed-size cache of the fields found for each user agent string. It balances recency against
 /// frequency, so a burst of new user agents does not push out the ones that keep coming back.
@@ -7,70 +28,163 @@ priv struct ArcCache {
     priv size: u64
     /// How much of `size` the recent entries should get.
     priv target: u64 = 0
-    priv recent: cache.Lru<str, Fields>
-    priv frequent: cache.Lru<str, Fields>
-    /// Keys lately evicted from `recent` and from `frequent`.
-    priv recent_ghosts: cache.Lru<str, ()>
-    priv frequent_ghosts: cache.Lru<str, ()>
+    priv lists: [Ends; 4] = [Ends {}; 4]
+    priv links: Vec<Link> = []
+    priv keys: Vec<str> = []
+    priv values: Vec<Fields> = []
+    priv unused: Vec<u32> = []
+    /// Open addressing with linear probing. A slot holds the hash's upper half and the entry's
+    /// index plus one, or zero.
+    priv table: Vec<u64>
 }
 
-/// `size` must be between 1 and `cache.MAX_ENTRIES`.
-priv fn arc_new(size: u64) -> ArcCache fails { cache.Error } {
-    ArcCache {
-        size,
-        recent: cache.Lru.new<str, Fields>(size)?,
-        frequent: cache.Lru.new<str, Fields>(size)?,
-        recent_ghosts: cache.Lru.new<str, ()>(size)?,
-        frequent_ghosts: cache.Lru.new<str, ()>(size)?,
+/// `size` must be at least 1.
+priv fn arc_new(size: u64) -> ArcCache { ArcCache { size, table: Vec.filled(16, 0u64) } }
+
+priv fn arc_len(c: ArcCache) -> u64 { c.lists[RECENT].len + c.lists[FREQUENT].len }
+
+/// Look up `key`, which hashes to `hash`. A second use moves it from the recent to the frequent
+/// entries.
+priv fn arc_get(mut c: ArcCache, hash: u64, key: str) -> Option<Fields> {
+    let .Some(entry) = arc_find(c, hash, key) else { return .None }
+    if c.links[entry.to_u64()].list >= RECENT_GHOSTS { return .None }
+    if c.lists[FREQUENT].newest != entry {
+        arc_unlink(mut c, entry)
+        arc_link(mut c, entry, FREQUENT)
     }
+    .Some(c.values[entry.to_u64()].clone())
 }
 
-priv fn arc_len(c: ArcCache) -> u64 { c.recent.len() + c.frequent.len() }
-
-/// Look `key` up. A second use moves it from the recent to the frequent entries.
-priv fn arc_get(mut c: ArcCache, key: str) -> Option<Fields> {
-    if c.frequent.get(key) is .Some(hit) { return .Some(hit) }
-    let .Some(value) = c.recent.remove(key) else { return .None }
-    let _ = c.frequent.put(key.clone(), value.clone())
-    .Some(value)
-}
-
-priv fn arc_add(mut c: ArcCache, key: str, move value: Fields) {
-    if c.recent.remove(key) is .Some(_) || c.frequent.contains(key) {
-        let _ = c.frequent.put(key.clone(), move value)
-        return
-    }
-    let recent_ghosts = c.recent_ghosts.len()
-    let frequent_ghosts = c.frequent_ghosts.len()
+priv fn arc_add(mut c: ArcCache, hash: u64, move key: str, move value: Fields) {
     let full = arc_len(c) >= c.size
-    if c.recent_ghosts.contains(key) {
-        let step = std.num.max(frequent_ghosts / recent_ghosts, 1)
-        c.target = std.num.min(c.target + step, c.size)
-        if full { arc_evict(mut c, false) }
-        let _ = c.recent_ghosts.remove(key)
-        let _ = c.frequent.put(key.clone(), move value)
-        return
-    }
-    if c.frequent_ghosts.contains(key) {
-        let step = std.num.max(recent_ghosts / frequent_ghosts, 1)
-        c.target = if step >= c.target { 0 } else { c.target - step }
-        if full { arc_evict(mut c, true) }
-        let _ = c.frequent_ghosts.remove(key)
-        let _ = c.frequent.put(key.clone(), move value)
+    if arc_find(c, hash, key) is .Some(entry) {
+        let list = c.links[entry.to_u64()].list
+        let recent = c.lists[RECENT_GHOSTS].len
+        let frequent = c.lists[FREQUENT_GHOSTS].len
+        arc_unlink(mut c, entry)
+        if list == RECENT_GHOSTS {
+            c.target = std.num.min(c.target + std.num.max(frequent / recent, 1), c.size)
+            if full { arc_evict(mut c, false) }
+        } else if list == FREQUENT_GHOSTS {
+            let step = std.num.max(recent / frequent, 1)
+            c.target = if step >= c.target { 0 } else { c.target - step }
+            if full { arc_evict(mut c, true) }
+        }
+        c.values[entry.to_u64()] = move value
+        arc_link(mut c, entry, FREQUENT)
         return
     }
     if full { arc_evict(mut c, false) }
-    if c.recent_ghosts.len() > c.size - c.target { let _ = c.recent_ghosts.pop_lru() }
-    if c.frequent_ghosts.len() > c.target { let _ = c.frequent_ghosts.pop_lru() }
-    let _ = c.recent.put(key.clone(), move value)
+    if c.lists[RECENT_GHOSTS].len > c.size - c.target { arc_forget_oldest(mut c, RECENT_GHOSTS) }
+    if c.lists[FREQUENT_GHOSTS].len > c.target { arc_forget_oldest(mut c, FREQUENT_GHOSTS) }
+    arc_insert(mut c, hash, move key, move value)
 }
 
 /// Evict from whichever side is over its share, remembering the key as a ghost.
 priv fn arc_evict(mut c: ArcCache, frequent_ghost: bool) {
-    let recent = c.recent.len()
-    if recent > 0 && (recent > c.target || (recent == c.target && frequent_ghost)) {
-        if c.recent.pop_lru() is .Some((key, _)) { let _ = c.recent_ghosts.put(key, ()) }
-    } else if c.frequent.pop_lru() is .Some((key, _)) {
-        let _ = c.frequent_ghosts.put(key, ())
+    let recent = c.lists[RECENT].len
+    let from = if recent > 0 && (recent > c.target || (recent == c.target && frequent_ghost)) { RECENT } else { FREQUENT }
+    let entry = c.lists[from].oldest
+    if entry == NO_STEP { return }
+    let ghosts = from + RECENT_GHOSTS
+    arc_unlink(mut c, entry)
+    c.values[entry.to_u64()] = Fields {}
+    arc_link(mut c, entry, ghosts)
+    if c.lists[ghosts].len > c.size { arc_forget_oldest(mut c, ghosts) }
+}
+
+priv fn arc_find(c: ArcCache, hash: u64, key: str) -> Option<u32> {
+    let mask = c.table.len() - 1
+    let at = hash & mask
+    loop {
+        let slot = c.table[at]
+        if slot == 0 { return .None }
+        if (slot >> 32) == (hash >> 32) {
+            let entry = (slot & 0xffff_ffff) - 1
+            if c.keys[entry] == key { return .Some(entry.to_u32()) }
+        }
+        at = (at + 1) & mask
     }
+}
+
+/// Take `entry` out of its list.
+priv fn arc_unlink(mut c: ArcCache, entry: u32) {
+    let link = c.links[entry.to_u64()]
+    let ends = c.lists[link.list]
+    if link.newer == NO_STEP { ends.newest = link.older } else { c.links[link.newer.to_u64()].older = link.older }
+    if link.older == NO_STEP { ends.oldest = link.newer } else { c.links[link.older.to_u64()].newer = link.newer }
+    ends.len -= 1
+    c.lists[link.list] = ends
+}
+
+/// Make `entry` the newest of `list`.
+priv fn arc_link(mut c: ArcCache, entry: u32, list: u64) {
+    let ends = c.lists[list]
+    let hash = c.links[entry.to_u64()].hash
+    c.links[entry.to_u64()] = Link { hash, older: ends.newest, list }
+    if ends.newest == NO_STEP { ends.oldest = entry } else { c.links[ends.newest.to_u64()].newer = entry }
+    ends.newest = entry
+    ends.len += 1
+    c.lists[list] = ends
+}
+
+priv fn arc_insert(mut c: ArcCache, hash: u64, move key: str, move value: Fields) {
+    if (c.keys.len() + 1) * 2 > c.table.len() { arc_grow(mut c) }
+    let entry = c.keys.len().to_u32()
+    if c.unused.is_empty() {
+        c.links.push(Link { hash })
+        c.keys.push(move key)
+        c.values.push(move value)
+    } else {
+        entry = c.unused[c.unused.len() - 1]
+        c.unused.truncate(c.unused.len() - 1)
+        c.links[entry.to_u64()] = Link { hash }
+        c.keys[entry.to_u64()] = move key
+        c.values[entry.to_u64()] = move value
+    }
+    arc_place(mut c.table, hash, entry)
+    arc_link(mut c, entry, RECENT)
+}
+
+priv fn arc_place(mut table: Vec<u64>, hash: u64, entry: u32) {
+    let mask = table.len() - 1
+    let at = hash & mask
+    while table[at] != 0 { at = (at + 1) & mask }
+    table[at] = (hash >> 32 << 32) | (entry.to_u64() + 1)
+}
+
+/// Double the table. Entries that are not in use are not in it.
+priv fn arc_grow(mut c: ArcCache) {
+    let table: Vec<u64> = Vec.filled(c.table.len() * 2, 0u64)
+    for slot in c.table {
+        if slot != 0 {
+            let entry = (slot & 0xffff_ffff) - 1
+            arc_place(mut table, c.links[entry].hash, entry.to_u32())
+        }
+    }
+    c.table = move table
+}
+
+priv fn arc_forget_oldest(mut c: ArcCache, list: u64) {
+    let entry = c.lists[list].oldest
+    if entry == NO_STEP { return }
+    arc_unlink(mut c, entry)
+    c.keys[entry.to_u64()] = ""
+    c.unused.push(entry)
+    let mask = c.table.len() - 1
+    let hole = c.links[entry.to_u64()].hash & mask
+    while (c.table[hole] & 0xffff_ffff) != entry.to_u64() + 1 { hole = (hole + 1) & mask }
+    // Move back the slots that probing would no longer find past the hole.
+    let at = hole
+    loop {
+        at = (at + 1) & mask
+        let slot = c.table[at]
+        if slot == 0 { break }
+        let home = c.links[(slot & 0xffff_ffff) - 1].hash & mask
+        if ((at + c.table.len() - home) & mask) >= ((at + c.table.len() - hole) & mask) {
+            c.table[hole] = slot
+            hole = at
+        }
+    }
+    c.table[hole] = 0
 }

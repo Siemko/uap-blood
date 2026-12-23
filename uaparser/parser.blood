@@ -85,12 +85,8 @@ pub fn Parser.new(move options: Options) -> Parser fails { Error } {
         ])?)
     }
     let size = if options.cache_size <= 0 { DEFAULT_CACHE_SIZE } else { options.cache_size }
-    let entries = std.num.min(size.to_u64(), cache.MAX_ENTRIES)
-    let (ua_cache, os_cache, device_cache) = try {
-        (arc_new(entries)?, arc_new(entries)?, arc_new(entries)?)
-    } catch {
-        cache.Error.InvalidConfig => fail Error.Definitions { why: "the cache size is out of range" },
-    }
+    // An entry's index has 32 bits, and there can be two ghosts for every entry.
+    let entries = std.num.min(size.to_u64(), 1 << 30)
     Parser {
         config: Config {
             mode: options.mode,
@@ -99,9 +95,9 @@ pub fn Parser.new(move options: Options) -> Parser fails { Error } {
             match_idx_not_ok: std.num.max(options.match_idx_not_ok, 0).to_u64(),
             debug: options.debug,
         },
-        ua_rules: rule_set(move ua, move ua_steps.out, 4, false, move ua_cache),
-        os_rules: rule_set(move os, move os_steps.out, 5, false, move os_cache),
-        device_rules: rule_set(move device, move device_steps.out, 3, true, move device_cache),
+        ua_rules: rule_set(move ua, move ua_steps.out, 4, false, arc_new(entries)),
+        os_rules: rule_set(move os, move os_steps.out, 5, false, arc_new(entries)),
+        device_rules: rule_set(move device, move device_steps.out, 3, true, arc_new(entries)),
     }
 }
 
@@ -116,21 +112,22 @@ pub fn Parser.close(move p: Parser) {
 /// Run every lookup the parser's mode asks for.
 pub fn Parser.parse(p: Parser, line: str) -> Client needs { std.Log } {
     let client = Client {}
-    if (p.config.mode & LOOKUP_USER_AGENT) != 0 { client.user_agent = .Some(p.parse_user_agent(line)) }
-    if (p.config.mode & LOOKUP_OS) != 0 { client.os = .Some(p.parse_os(line)) }
-    if (p.config.mode & LOOKUP_DEVICE) != 0 { client.device = .Some(p.parse_device(line)) }
+    let hash = line_hash(line)
+    if (p.config.mode & LOOKUP_USER_AGENT) != 0 { client.user_agent = .Some(user_agent_of(lookup(p.ua_rules, line, hash, p.config))) }
+    if (p.config.mode & LOOKUP_OS) != 0 { client.os = .Some(os_of(lookup(p.os_rules, line, hash, p.config))) }
+    if (p.config.mode & LOOKUP_DEVICE) != 0 { client.device = .Some(device_of(lookup(p.device_rules, line, hash, p.config))) }
     if p.config.use_sort { check_and_sort(p) }
     client
 }
 
 /// The browser `line` names, with family `Other` when no pattern matches.
-pub fn Parser.parse_user_agent(p: Parser, line: str) -> UserAgent { user_agent_of(lookup(p.ua_rules, line, p.config)) }
+pub fn Parser.parse_user_agent(p: Parser, line: str) -> UserAgent { user_agent_of(lookup(p.ua_rules, line, line_hash(line), p.config)) }
 
 /// The operating system `line` names, with family `Other` when no pattern matches.
-pub fn Parser.parse_os(p: Parser, line: str) -> Os { os_of(lookup(p.os_rules, line, p.config)) }
+pub fn Parser.parse_os(p: Parser, line: str) -> Os { os_of(lookup(p.os_rules, line, line_hash(line), p.config)) }
 
 /// The device `line` names, with family `Other` when no pattern matches.
-pub fn Parser.parse_device(p: Parser, line: str) -> Device { device_of(lookup(p.device_rules, line, p.config)) }
+pub fn Parser.parse_device(p: Parser, line: str) -> Device { device_of(lookup(p.device_rules, line, line_hash(line), p.config)) }
 
 priv fn user_agent_of(move f: Fields) -> UserAgent {
     let Fields { first, second, third, fourth, .. } = move f

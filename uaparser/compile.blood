@@ -88,6 +88,8 @@ priv struct Program {
     priv marks: u32
     /// Capture groups, with the whole match as the first.
     priv groups: u32
+    /// What a match can go on with after an ASCII character.
+    priv second: First
 }
 
 priv struct Compiler {
@@ -118,11 +120,48 @@ priv fn compile(mut c: Compiler, source: str, fold: bool) -> Option<Program> {
     let flag = fold
     let root = parse_choice(mut c, source, mut flag)
     if !c.ok || c.at < source.len() { return .None }
-    let any = First { ascii: CharSet { low: std.u64.MAX, high: std.u64.MAX, wide: 7 }, empty: true }
-    let last = add_step(mut c, .Match, any)
+    let last = add_step(mut c, .Match, anything())
     let start = emit(mut c, root, last)
     if !c.ok { return .None }
-    .Some(Program { start, marks: c.marks, groups: c.groups + 1 })
+    .Some(Program { start, marks: c.marks, groups: c.groups + 1, second: second_of(c.out, start, 0) })
+}
+
+priv fn anything() -> First {
+    First { ascii: CharSet { low: std.u64.MAX, high: std.u64.MAX, wide: 7 }, empty: true }
+}
+
+/// What can come after the first character of a match from `step`.
+priv fn second_of(s: Steps, step: u32, depth: u64) -> First {
+    if depth > 8 { return anything() }
+    match s.steps[step.to_u64()] {
+        .Match => anything(),
+        .Text { at, len, next } => {
+            // A character outside ASCII is several bytes of text.
+            if len == 1 || s.text[at.to_u64()] >= 128 { return if len == 1 { s.firsts[next.to_u64()] } else { anything() } }
+            First { ascii: text_first(s.text[at.to_u64() + 1]) }
+        },
+        .Class { next, .. } => s.firsts[next.to_u64()],
+        .Run { set, min, max, next } | .LazyRun { set, min, max, next } => {
+            let more = First { ascii: s.sets[set.to_u64()] }
+            if min > 1 { return more }
+            let first = s.firsts[next.to_u64()]
+            if max > 1 { first = either(first, more) }
+            if min == 0 { either(first, second_of(s, next, depth + 1)) } else { first }
+        },
+        .Split { first, second } => either(second_of(s, first, depth + 1), second_of(s, second, depth + 1)),
+        .Choice { arms } => {
+            let all = First {}
+            let i = arms.to_u64()
+            while s.arms[i] != NO_STEP {
+                all = either(all, second_of(s, s.arms[i], depth + 1))
+                i += 1
+            }
+            all
+        },
+        .Switch { .. } => anything(),
+        .Mark { next, .. } | .Save { next, .. } | .Start { next } | .WordEdge { next, .. } => second_of(s, next, depth + 1),
+        .End { .. } => First { empty: true },
+    }
 }
 
 priv fn add_node(mut c: Compiler, node: Node) -> u32 {

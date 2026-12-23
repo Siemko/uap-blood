@@ -186,6 +186,15 @@ priv fn words_between(src: [u8], from: u64, to: u64) -> Vec<Vec<str>> {
         }
         let end = atom_end(src, at)
         let next = repeat_end(src, end)
+        // A group that matches once and has no alternatives might as well not be there.
+        if src[at] == ')' {
+            at = next
+            continue
+        }
+        if src[at] == '(' && end == next && group_body(src, at, end) < end && !has_alternatives(src, group_body(src, at, end), end - 1) {
+            at = group_body(src, at, end)
+            continue
+        }
         // An atom that may be absent promises nothing.
         let required = end == next || src[end] == '+' || (src[end] == '{' && end + 1 < src.len() && src[end + 1] >= '1' && src[end + 1] <= '9')
         if src[at] == '(' {
@@ -209,6 +218,15 @@ priv fn words_between(src: [u8], from: u64, to: u64) -> Vec<Vec<str>> {
     end_run(mut run, mut all)
     if !alternatives { return all }
     if add_best(all, mut either) { [either] } else { [] }
+}
+
+priv fn has_alternatives(src: [u8], from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        if src[at] == '|' { return true }
+        at = atom_end(src, at)
+    }
+    false
 }
 
 /// Keep `run` as a word of its own. Two letters are in nearly every line, so they don't count.

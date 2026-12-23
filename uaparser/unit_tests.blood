@@ -155,25 +155,44 @@ test "embedded definitions match the submodule" {
 }
 
 test "a scan does not evict what the ARC cache saw twice" {
-    let c = arc_new(4)?
-    arc_add(mut c, "hot", Fields { first: "1" })
-    assert arc_get(mut c, "hot") == .Some(Fields { first: "1" })
-    for i in 0..20 { arc_add(mut c, "cold$i", Fields { first: "0" }) }
+    let c = arc_new(4)
+    arc_add(mut c, line_hash("hot"), "hot", Fields { first: "1" })
+    assert arc_get(mut c, line_hash("hot"), "hot") == .Some(Fields { first: "1" })
+    for i in 0..20 { arc_add(mut c, line_hash("cold$i"), "cold$i", Fields { first: "0" }) }
     assert arc_len(c) == 4
-    assert arc_get(mut c, "hot") == .Some(Fields { first: "1" })
-    assert arc_get(mut c, "cold0") is .None
+    assert arc_get(mut c, line_hash("hot"), "hot") == .Some(Fields { first: "1" })
+    assert arc_get(mut c, line_hash("cold0"), "cold0") is .None
+}
+
+test "the ARC cache finds what it should after many evictions" {
+    let c = arc_new(50)
+    let x: u64 = 1
+    for i in 0..20_000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let key = "k${(x >> 8) % (if i % 3 == 0 { 20 } else { 200 })}"
+        // Few distinct hashes, so that probing has to step over other entries.
+        let hash = line_hash(key) & 0x3f
+        if arc_get(mut c, hash, key) is .Some(got) { assert got.first == key } else {
+            arc_add(mut c, hash, key.clone(), Fields { first: key.clone() })
+            assert arc_get(mut c, hash, key) is .Some(_)
+        }
+        assert arc_len(c) <= 50 && c.lists[2].len <= 50 && c.lists[3].len <= 50
+    }
+    let used: u64 = 0
+    for slot in c.table { if slot != 0 { used += 1 } }
+    assert used == arc_len(c) + c.lists[2].len + c.lists[3].len && used + c.unused.len() == c.keys.len()
 }
 
 test "a key that returns after eviction raises the recent share" {
-    let c = arc_new(2)?
-    arc_add(mut c, "a", Fields { first: "a" })
-    let _ = arc_get(mut c, "a")
-    arc_add(mut c, "b", Fields { first: "b" })
-    arc_add(mut c, "c", Fields { first: "c" })
-    assert arc_get(mut c, "b") is .None && c.target == 0
-    arc_add(mut c, "b", Fields { first: "b" })
+    let c = arc_new(2)
+    arc_add(mut c, line_hash("a"), "a", Fields { first: "a" })
+    let _ = arc_get(mut c, line_hash("a"), "a")
+    arc_add(mut c, line_hash("b"), "b", Fields { first: "b" })
+    arc_add(mut c, line_hash("c"), "c", Fields { first: "c" })
+    assert arc_get(mut c, line_hash("b"), "b") is .None && c.target == 0
+    arc_add(mut c, line_hash("b"), "b", Fields { first: "b" })
     assert c.target == 1 && arc_len(c) == 2
-    assert arc_get(mut c, "b") == .Some(Fields { first: "b" })
+    assert arc_get(mut c, line_hash("b"), "b") == .Some(Fields { first: "b" })
 }
 
 test "the README example" {
@@ -188,15 +207,16 @@ test "the README example" {
 }
 
 test "a pattern's required words" {
-    assert required_words("(Chrome)/([0-9]+)") == [["chrome"]]
+    assert required_words("(Chrome)/([0-9]+)") == [["chrome/"]]
     assert required_words("(Fennec|Phoenix)x?") == [["fennec", "phoenix"]]
     assert required_words("Android.*(SM-[A-Z]+)(?: Build|/[(])?.*(?:Mobile)") == [["android"], ["sm-"], ["mobile"]]
+    assert required_words("a(?:(b)c)d(e|f)") == [["abcd"]]
     assert required_words("a?|[bc]").is_empty()
     assert required_words("Win[Dd]ows[ ]N\\.T+x.*[a-c]rv:9{0,2}zz") == [["windows n.t"], ["rv:"]]
     assert required_words("abc{2}def{0}(?i:Ghi)(?P<n>jkl)") == [["abc"], ["ghi"]]
     assert required_words("(abc)*def(?:ghi){0,2}[(]jkl") == [["def"], ["(jkl"]]
     assert required_words("x(?i)(chrome)") == [["chrome"]]
-    assert required_words("(abc|(def)ghij)jkl") == [["abc", "ghij"], ["jkl"]]
+    assert required_words("(abc|(def)ghij)jkl") == [["abc", "defghij"], ["jkl"]]
     assert required_words("^.{0,9}(bot|silk|^NING|A[(]x)") == [["bot", "silk", "ning", "a(x"]]
     assert required_words("(chrome|)firefox|(?:x|yz)").is_empty()
 }

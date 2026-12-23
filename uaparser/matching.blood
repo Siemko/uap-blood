@@ -92,9 +92,9 @@ priv fn close_rule_set(move set: RuleSet) {
     let _ = Mutex.into_inner(move cache)
 }
 
-/// The fields for `line`, from the cache when it was asked for before.
-priv fn lookup(set: RuleSet, line: str, config: Config) -> Fields {
-    if set.cache.with({ mut c => arc_get(mut c[0], line) }) is .Some(hit) { return hit }
+/// The fields for `line`, from the cache when it was asked for before. `hash` is the line's.
+priv fn lookup(set: RuleSet, line: str, hash: u64, config: Config) -> Fields {
+    if set.cache.with({ mut c => arc_get(mut c[0], hash, line) }) is .Some(hit) { return hit }
     let found = find_fields(set, line, config)
     while found.len() < 5 { found.push("") }
     let fields = Fields {
@@ -104,15 +104,23 @@ priv fn lookup(set: RuleSet, line: str, config: Config) -> Fields {
         fourth: found[3].clone(),
         fifth: found[4].clone(),
     }
-    set.cache.with { mut c => arc_add(mut c[0], line, fields.clone()) }
+    let (key, kept) = (line.clone(), fields.clone())
+    set.cache.with { mut c => arc_add(mut c[0], hash, key, kept) }
     fields
+}
+
+/// The cache reads both ends of a hash, so spread it out.
+@overflow(wrap)
+priv fn line_hash(line: str) -> u64 {
+    let hash = std.Hash.hash(line) * 0x9e37_79b9_7f4a_7c15
+    hash ^ (hash >> 32)
 }
 
 /// The fields of the first rule whose family is not empty. When there is none the family is
 /// `Other`, and like uap-go the other fields keep what the last matching rule gave them.
 priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     let fields: Vec<str> = []
-    let scratch = Scratch {}
+    let scratch = scratch_new()
     let wanted = candidates(set.keywords, keyword_text(line))
     if config.use_sort {
         // Searching a copy keeps the lock short and a concurrent sort out of the way.

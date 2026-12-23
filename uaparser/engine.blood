@@ -25,6 +25,10 @@ priv struct Scratch {
     priv slots: Vec<u32> = []
 }
 
+priv fn scratch_new() -> Scratch {
+    Scratch { retries: Vec.with_capacity(64), passed: Vec.with_capacity(64), slots: Vec.with_capacity(16) }
+}
+
 /// The longest line this engine takes. A run can cost time in proportion to the square of the
 /// line's length, so longer ones are left to `pkg/regex`.
 priv const MAX_LINE: u64 = 2000
@@ -43,7 +47,11 @@ priv fn search(s: Steps, p: Program, line: [u8], mut w: Scratch) -> bool {
         for at in 0..line.len() {
             let b = line[at]
             // A match can't start inside a character.
-            let fits = if b < 128 { holds_ascii(set, b) } else { set.wide != 0 && b >= 0xc0 }
+            let fits = if b < 128 {
+                holds_ascii(set, b) && can_start(p.second, line, at + 1)
+            } else {
+                set.wide != 0 && b >= 0xc0
+            }
             if fits && matches_at(s, p, line, at, mut w) { return true }
         }
         return first.empty && matches_at(s, p, line, line.len(), mut w)
