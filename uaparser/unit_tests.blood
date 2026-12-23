@@ -37,13 +37,20 @@ test "class syntax that only Go reads literally" {
     assert found(r"[\[\]]+", "a[]b") == "[]"
 }
 
+test "braces that only Go reads literally" {
+    assert found("a{,2}", "aa{,2}") == "a{,2}"
+    assert found("a{02}", "aa{02}") == "a{02}"
+    assert found("a{1,02}|{x", "aa{x") == "{x"
+    assert found(r"a{2}\x{62}\p{Greek}{1,}", "aabαβ") == "aabαβ"
+}
+
 test "alternatives prefer the leftmost, then the first" {
     assert found("a|ab", "xab") == "a"
     assert found(".{2}", "éab") == "éa"
 }
 
 test "flags apply to the whole pattern" {
-    provide { std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.Log.Null } {
         let p = new_from_bytes("user_agent_parsers:\n  - regex: '(chrome)|(x)'\n    regex_flag: 'i'\n")?
         defer Parser.close(move p)
         assert p.parse_user_agent("CHROME").family == "CHROME"
@@ -71,6 +78,35 @@ test "the engine reads every embedded pattern and template" {
     for d in defs.os { if rule(mut c, d.regex_flag, d.regex, [d.os_replacement.clone()])?.program is .None { left.push(d.regex.clone()) } }
     for d in defs.device { if rule(mut c, d.regex_flag, d.regex, [d.device_replacement.clone(), d.brand_replacement.clone(), d.model_replacement.clone()])?.program is .None { left.push(d.regex.clone()) } }
     assert left.is_empty()
+}
+
+/// The groups of the first match as `from,to` pairs, the way Go's `FindStringSubmatchIndex` has them.
+priv fn groups(expr: str, line: str) -> str {
+    let c = Compiler {}
+    let .Some(p) = compile(mut c, expr, false) else { return "refused" }
+    let w = scratch_new()
+    if !search(c.out, p, line, mut w) { return "no match" }
+    let out = "".clone()
+    for slot in w.slots { if slot == NO_STEP { out.push("- ") } else { out.push("$slot ") } }
+    out
+}
+
+test "loops that can match nothing stop where Go stops" {
+    assert groups("(a|)+", "aab") == "0 2 1 2 "
+    assert groups("(a*)+", "b") == "0 0 0 0 "
+    assert groups("(|a)*", "aa") == "0 0 0 0 "
+    assert groups("(a*?)*?b", "aab") == "0 3 0 2 "
+    assert groups("(a|b*)*?c", "abbac") == "0 5 3 4 "
+    assert groups("((a?)(b?)){2,}", "aba") == "0 3 2 3 2 3 3 3 "
+    assert groups("(?:(a)|b?){2,}c", "abc") == "0 3 0 1 "
+    assert groups("(?:(a)|b?){2,}c", "bc") == "0 2 - - "
+    assert groups("(a|(b*))+c", "abbc") == "0 4 1 3 1 3 "
+}
+
+test "repeats Go reads as text or refuses are left to the library" {
+    assert groups("a_{01}", "a_{01}") == "refused"
+    assert groups("a{,2}", "a{,2}") == "refused"
+    assert groups("((k{0,30}){0,30}){0,2}", "k") == "refused"
 }
 
 test "a pattern too large to compile is refused at once" {
@@ -113,7 +149,7 @@ test "without definitions everything is Other" {
 }
 
 test "mode picks the lookups" {
-    provide { std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.Log.Null } {
         let p = Parser.new(Options { mode: LOOKUP_OS })?
         let client = p.parse("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         p.close()
@@ -196,7 +232,7 @@ test "a key that returns after eviction raises the recent share" {
 }
 
 test "the README example" {
-    provide { std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.Log.Null } {
         let parser = Parser.new(Options {})?
         defer Parser.close(move parser)
         let client = parser.parse("Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_3; en-us; Silk/1.1.0-80) AppleWebKit/533.16 (KHTML, like Gecko) Version/5.0 Safari/533.16 Silk-Accelerated=true")

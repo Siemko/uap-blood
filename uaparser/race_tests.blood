@@ -65,7 +65,7 @@ priv fn build_and_close() -> u64 {
 }
 
 /// How many of one task's parses gave the expected client.
-priv fn parse_shared(p: Parser, task: u64) -> u64 needs { std.tasks.Tasks, std.Log } {
+priv fn parse_shared(p: Parser, task: u64) -> u64 needs { std.Log } {
     let cases = shared_cases()
     let good: u64 = 0
     for i in 0..ITERATIONS {
@@ -93,7 +93,7 @@ priv fn parse_one_kind(p: Parser, task: u64) -> u64 {
 }
 
 /// Mix whole parses, which may sort, with single lookups.
-priv fn parse_while_sorting(p: Parser, task: u64) -> u64 needs { std.tasks.Tasks, std.Log } {
+priv fn parse_while_sorting(p: Parser, task: u64) -> u64 needs { std.Log } {
     let lines = sort_cases()
     let good: u64 = 0
     for i in 0..ITERATIONS {

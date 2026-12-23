@@ -62,15 +62,36 @@ priv fn go_syntax(expr: str) -> str {
                 out.push_byte(')')
                 at += 2
             } else {
-                out.push_bytes(src[at..at + 2])
-                at += 2
+                let end = escape_end(src, at)
+                out.push_bytes(src[at..end])
+                at = end
             }
         } else {
+            if src[at] == '{' && !starts_repeat(src, at) { out.push_byte('\\') }
             out.push_byte(src[at])
             at += 1
         }
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether Go reads the brace at `at` as a repeat. `{,2}`, `{02}` and the like are text to it.
+priv fn starts_repeat(src: [u8], at: u64) -> bool {
+    let i = count_end(src, at + 1)
+    if i == at + 1 { return false }
+    if i < src.len() && src[i] == ',' {
+        let end = count_end(src, i + 1)
+        if end == i + 1 && end < src.len() && src[end] != '}' { return false }
+        i = end
+    }
+    i < src.len() && src[i] == '}'
+}
+
+/// The end of the number at `at`, or `at` when there is none or it has a leading zero.
+priv fn count_end(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i < src.len() && src[i] >= '0' && src[i] <= '9' { i += 1 }
+    if i > at + 1 && src[at] == '0' { at } else { i }
 }
 
 /// The class items a Perl escape stands for in Go. Its `\s` leaves out `\v`.

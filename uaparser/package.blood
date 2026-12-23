@@ -3,7 +3,6 @@
 Package {
     name: "uaparser"
     version: "0.1.2"
-    caps: [.Scheduler]
     test_caps: [.Fs, .Scheduler]
     deps: [Dep { name: "regex", source: .Blood }, Dep { name: "yaml", source: .Blood }]
 }

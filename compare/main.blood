@@ -7,7 +7,7 @@ priv const USAGE: str = "Usage: uap_compare [old|new|both] [concurrency level]\n
 pub struct Run { pub lines: u64, pub elapsed_ns: u64 }
 
 /// Parse every line, timing only the parser.
-pub fn run_test(p: uaparser.Parser, lines: Vec<str>) -> Run needs { std.tasks.Tasks, std.Log } {
+pub fn run_test(p: uaparser.Parser, lines: Vec<str>) -> Run needs { std.Log } {
     let elapsed_ns: u64 = 0
     for line in lines {
         let start = std.perf.now_ns()

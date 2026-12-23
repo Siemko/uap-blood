@@ -84,7 +84,7 @@ test "TestDeviceParsing" {
 }
 
 test "TestGenericParseMethodConcurrency" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.Log.Null } {
         let p = core_parser()?
         defer Parser.close(move p)
         let fields: Vec<str> = ["family", "major", "minor", "patch", "patch_minor"]
@@ -98,7 +98,7 @@ test "TestGenericParseMethodConcurrency" {
 }
 
 test "TestNewWithZeroCacheSize" {
-    provide { std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.Log.Null } {
         let line = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         let sizes: Vec<i64> = [0, -1]
         for size in sizes {
