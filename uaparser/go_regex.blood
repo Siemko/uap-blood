@@ -3,19 +3,14 @@
 /// `[`, `&&`, `--` and `~~` a meaning inside a class.
 namespace uaparser
 
-/// Check `expr` with Go's `(?flags)` prefix, returning what to compile and the words a match must
-/// hold.
-priv fn check_regex(flags: str, expr: str) -> (str, Vec<Vec<str>>) fails { Error } {
-    let body = go_syntax(expr)
-    let words = required_words(body)
-    let source = if flags.is_empty() { move body } else { "(?$flags)$body" }
+/// Check that `source`, which stands for the Go pattern `expr`, compiles.
+priv fn check_regex(source: str, expr: str) fails { Error } {
     try {
         let parsed = regex.parse_runtime(source)?
         if may_be_too_large(source) { let _ = regex.pike_from_parsed(parsed)? }
     } catch {
         regex.Refused { why, .. } => fail Error.Regex { regex: expr.clone(), why },
     }
-    (source, words)
 }
 
 /// Compiling fails on a program of more than two million steps, and on nothing else that parsed.

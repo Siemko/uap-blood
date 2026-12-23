@@ -1,0 +1,273 @@
+/// Running the programs of `compile.blood`. A search tries alternatives in order and steps back
+/// when one fails, which gives the matches Go's `regexp` gives. Marks keep it from trying the same
+/// thing at the same position twice.
+namespace uaparser
+
+/// What to do when the current attempt fails, newest first.
+@derive(Copy)
+priv enum Retry {
+    Step { step: u32, at: u32 },
+    /// Go on with the list of steps at `arms`.
+    Arms { arms: u32, at: u32 },
+    /// End a run at `at` or before, but not before `least`.
+    Shorter { step: u32, least: u32, at: u32 },
+    /// Add up to `left` characters to a lazy run that ended at `at`.
+    Longer { step: u32, at: u32, left: u32 },
+    Slot { slot: u32, old: u32 },
+}
+
+/// Memory for searches, to use again for the next one.
+priv struct Scratch {
+    priv retries: Vec<Retry> = []
+    /// Marks passed, a bit for each at each position.
+    priv passed: Vec<u64> = []
+    /// Where each capture group starts and ends, or [[NO_STEP]].
+    priv slots: Vec<u32> = []
+}
+
+/// The longest line this engine takes. A run can cost time in proportion to the square of the
+/// line's length, so longer ones are left to `pkg/regex`.
+priv const MAX_LINE: u64 = 2000
+
+/// Find the first match of `p` in `line`, leaving its groups in `w.slots`.
+priv fn search(s: Steps, p: Program, line: [u8], mut w: Scratch) -> bool {
+    w.slots.clear()
+    for _i in 0..p.groups * 2 { w.slots.push(NO_STEP) }
+    w.passed.clear()
+    for _i in 0..(p.marks.to_u64() * (line.len() + 1)) / 64 + 1 { w.passed.push(0) }
+    w.retries.clear()
+    let first = s.firsts[p.start.to_u64()]
+    let anchored = s.steps[p.start.to_u64()] is .Start { .. }
+    let last = if anchored { 0 } else { line.len() }
+    for at in 0..last + 1 {
+        if !can_start(first, line, at) { continue }
+        if at < line.len() && (line[at] & 0xc0) == 0x80 { continue }
+        if attempt(s, p.start, line, at, mut w) is .Some(end) {
+            w.slots[0] = at.to_u32()
+            w.slots[1] = end.to_u32()
+            return true
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn can_start(first: First, line: [u8], at: u64) -> bool {
+    if at >= line.len() { return first.empty }
+    let b = line[at]
+    if b < 128 { holds_ascii(first.ascii, b) } else { first.ascii.wide != 0 }
+}
+
+/// How many bytes the character of `set` at `at` takes, or zero when there is none.
+@inline(always)
+priv fn char_width(set: CharSet, line: [u8], at: u64) -> u64 {
+    if at >= line.len() { return 0 }
+    let b = line[at]
+    if b < 128 { return if holds_ascii(set, b) { 1 } else { 0 } }
+    wide_width(set, line, at)
+}
+
+priv fn wide_width(set: CharSet, line: [u8], at: u64) -> u64 {
+    if set.wide == 0 { return 0 }
+    let width = std.text.scalar_len(line[at])
+    let kind = if line[at] == 0xc5 && line[at + 1] == 0xbf {
+        WIDE_LONG_S
+    } else if line[at] == 0xe2 && line[at + 1] == 0x84 && line[at + 2] == 0xaa {
+        WIDE_KELVIN
+    } else {
+        WIDE_ANY
+    }
+    if set.wide & kind != 0 { width } else { 0 }
+}
+
+priv fn is_word_at(line: [u8], at: u64) -> bool { at < line.len() && (is_alphanumeric(line[at]) || line[at] == '_') }
+
+/// Follow `start` from `from`, returning where the match ends.
+priv fn attempt(s: Steps, start: u32, line: [u8], from: u64, mut w: Scratch) -> Option<u64> {
+    let step = start
+    let at = from
+    loop {
+        let go = true
+        match s.steps[step.to_u64()] {
+            .Text { at: text, len, next } => {
+                go = has_text(s.text, text.to_u64(), len.to_u64(), line, at)
+                at += len.to_u64()
+                step = next
+            },
+            .Class { set, next } => {
+                let width = char_width(s.sets[set.to_u64()], line, at)
+                go = width != 0
+                at += width
+                step = next
+            },
+            .Run { set, min, max, next: _ } => {
+                let members = s.sets[set.to_u64()]
+                let least = at
+                let count: u32 = 0
+                while count < max {
+                    let width = char_width(members, line, at)
+                    if width == 0 { break }
+                    at += width
+                    count += 1
+                    if count == min { least = at }
+                }
+                go = count >= min && end_run_at(s, mut step, line, least, mut at, mut w)
+            },
+            .LazyRun { set, min, max, next: _ } => {
+                let members = s.sets[set.to_u64()]
+                let count: u32 = 0
+                while count < min {
+                    let width = char_width(members, line, at)
+                    if width == 0 { break }
+                    at += width
+                    count += 1
+                }
+                go = count == min && extend_run(s, mut step, line, mut at, max - min, true, mut w)
+            },
+            .Split { first, second } => {
+                if can_start(s.firsts[second.to_u64()], line, at) {
+                    if can_start(s.firsts[first.to_u64()], line, at) {
+                        w.retries.push(.Step { step: second, at: at.to_u32() })
+                        step = first
+                    } else {
+                        step = second
+                    }
+                } else {
+                    step = first
+                }
+            },
+            .Choice { arms } => go = next_arm(s, arms.to_u64(), mut step, line, at, mut w),
+            .Switch { row } => {
+                let entry = row.to_u64() + (if at < line.len() { line[at].to_u64() } else { 256 })
+                go = next_arm(s, s.rows[entry].to_u64(), mut step, line, at, mut w)
+            },
+            .Mark { bit, next } => {
+                let index = bit.to_u64() * (line.len() + 1) + at
+                let mask = 1u64 << (index % 64)
+                let word = w.passed[index / 64]
+                go = word & mask == 0
+                w.passed[index / 64] = word | mask
+                step = next
+            },
+            .Save { slot, next } => {
+                w.retries.push(.Slot { slot, old: w.slots[slot.to_u64()] })
+                w.slots[slot.to_u64()] = at.to_u32()
+                step = next
+            },
+            .Start { next } => {
+                go = at == 0
+                step = next
+            },
+            .End { next } => {
+                go = at == line.len()
+                step = next
+            },
+            .WordEdge { negated, next } => {
+                let before = at > 0 && is_word_at(line, at - 1)
+                go = (before != is_word_at(line, at)) != negated
+                step = next
+            },
+            .Match => return .Some(at),
+        }
+        while !go {
+            if w.retries.is_empty() { return .None }
+            let retry = w.retries[w.retries.len() - 1]
+            w.retries.truncate(w.retries.len() - 1)
+            match retry {
+                .Slot { slot, old } => w.slots[slot.to_u64()] = old,
+                .Step { step: other, at: back } => {
+                    step = other
+                    at = back.to_u64()
+                    go = true
+                },
+                .Arms { arms, at: back } => {
+                    at = back.to_u64()
+                    go = next_arm(s, arms.to_u64(), mut step, line, at, mut w)
+                },
+                .Shorter { step: run, least, at: end } => {
+                    step = run
+                    at = end.to_u64()
+                    go = end_run_at(s, mut step, line, least.to_u64(), mut at, mut w)
+                },
+                .Longer { step: run, at: end, left } => {
+                    step = run
+                    at = end.to_u64()
+                    go = extend_run(s, mut step, line, mut at, left, false, mut w)
+                },
+            }
+        }
+    }
+}
+
+@inline
+priv fn has_text(text: Vec<u8>, from: u64, len: u64, line: [u8], at: u64) -> bool {
+    if at + len > line.len() { return false }
+    for i in 0..len { if text[from + i] != line[at + i] { return false } }
+    true
+}
+
+/// End the run at `step` at the last position up to `at` where what follows can start.
+priv fn end_run_at(s: Steps, mut step: u32, line: [u8], least: u64, mut at: u64, mut w: Scratch) -> bool {
+    let .Run { next, .. } = s.steps[step.to_u64()] else { return false }
+    let first = s.firsts[next.to_u64()]
+    loop {
+        let before = at
+        if at > least {
+            before = at - 1
+            while (line[before] & 0xc0) == 0x80 { before -= 1 }
+        }
+        if can_start(first, line, at) {
+            if at > least { w.retries.push(.Shorter { step, least: least.to_u32(), at: before.to_u32() }) }
+            step = next
+            return true
+        }
+        if at <= least { return false }
+        at = before
+    }
+}
+
+/// End the lazy run at `step` at the next position, from `at` on, where what follows can start.
+/// `here` tells whether `at` itself will do.
+priv fn extend_run(
+    s: Steps,
+    mut step: u32,
+    line: [u8],
+    mut at: u64,
+    left: u32,
+    here: bool,
+    mut w: Scratch,
+) -> bool {
+    let .LazyRun { set, next, .. } = s.steps[step.to_u64()] else { return false }
+    let first = s.firsts[next.to_u64()]
+    let members = s.sets[set.to_u64()]
+    let more = left
+    let fits = here
+    loop {
+        if fits && can_start(first, line, at) {
+            if more > 0 { w.retries.push(.Longer { step, at: at.to_u32(), left: more }) }
+            step = next
+            return true
+        }
+        if more == 0 { return false }
+        let width = char_width(members, line, at)
+        if width == 0 { return false }
+        at += width
+        more -= 1
+        fits = true
+    }
+}
+
+/// Take the next step of the list at `arms` that can start at `at`.
+priv fn next_arm(s: Steps, arms: u64, mut step: u32, line: [u8], at: u64, mut w: Scratch) -> bool {
+    let i = arms
+    loop {
+        let arm = s.arms[i]
+        if arm == NO_STEP { return false }
+        i += 1
+        if can_start(s.firsts[arm.to_u64()], line, at) {
+            if s.arms[i] != NO_STEP { w.retries.push(.Arms { arms: i.to_u32(), at: at.to_u32() }) }
+            step = arm
+            return true
+        }
+    }
+}

@@ -1,0 +1,651 @@
+/// Compiling Go patterns for the matcher in `engine.blood`. It reads the syntax uap-core uses; a
+/// pattern with anything else, or with an error in it, is left to `pkg/regex`.
+namespace uaparser
+
+/// The characters a class holds: a bit for each ASCII one, and what it does with the others.
+@derive(Copy, Eq)
+priv struct CharSet {
+    priv low: u64 = 0
+    priv high: u64 = 0
+    /// [[WIDE_ANY]], [[WIDE_LONG_S]] and [[WIDE_KELVIN]] bits.
+    priv wide: u8 = 0
+}
+
+/// Every character outside ASCII but the two below.
+priv const WIDE_ANY: u8 = 1
+/// `ſ`, which folds to `s`.
+priv const WIDE_LONG_S: u8 = 2
+/// The Kelvin sign, which folds to `k`.
+priv const WIDE_KELVIN: u8 = 4
+
+/// What a match from some step on can start with.
+@derive(Copy)
+priv struct First {
+    priv ascii: CharSet = CharSet {}
+    /// It can also match nothing at the end of the line.
+    priv empty: bool = false
+}
+
+@derive(Copy)
+priv enum Node {
+    Nothing,
+    Text { at: u32, len: u32 },
+    Class { set: u32 },
+    Start,
+    End,
+    WordEdge { negated: bool },
+    Sequence { first: u32 },
+    Choice { first: u32 },
+    Group { body: u32, slot: u32 },
+    Repeat { body: u32, min: u32, max: u32, lazy: bool },
+}
+
+/// One step of a program. `next` is where to go on after it.
+@derive(Copy)
+priv enum Step {
+    Text { at: u32, len: u32, next: u32 },
+    Class { set: u32, next: u32 },
+    /// As many characters of a class as fit, then fewer.
+    Run { set: u32, min: u32, max: u32, next: u32 },
+    /// As few characters of a class as will do, then more.
+    LazyRun { set: u32, min: u32, max: u32, next: u32 },
+    Split { first: u32, second: u32 },
+    /// Try the steps that start at `arms` in order, up to a [[NO_STEP]].
+    Choice { arms: u32 },
+    /// The same, with a list for each byte the line may go on with.
+    Switch { row: u32 },
+    /// Go on only the first time the search gets here at this position.
+    Mark { bit: u32, next: u32 },
+    Save { slot: u32, next: u32 },
+    Start { next: u32 },
+    End { next: u32 },
+    WordEdge { negated: bool, next: u32 },
+    Match,
+}
+
+priv const NO_STEP: u32 = 0xffff_ffff
+priv const NO_LIMIT: u32 = 0xffff_ffff
+/// The most steps one pattern may take before it is left to `pkg/regex`.
+priv const MAX_STEPS: u64 = 5000
+priv const MAX_DEPTH: u64 = 100
+
+/// The steps of many patterns, which share their classes and texts.
+priv struct Steps {
+    priv steps: Vec<Step> = []
+    /// For each step, what a match from there can start with.
+    priv firsts: Vec<First> = []
+    priv sets: Vec<CharSet> = []
+    priv text: Vec<u8> = []
+    priv arms: Vec<u32> = []
+    /// 257 entries into `arms` for each switch: one for each byte, and one for the end of the line.
+    priv rows: Vec<u32> = []
+}
+
+/// Where one pattern starts in its [[Steps]].
+@derive(Copy)
+priv struct Program {
+    priv start: u32
+    priv marks: u32
+    /// Capture groups, with the whole match as the first.
+    priv groups: u32
+}
+
+priv struct Compiler {
+    priv out: Steps = Steps {}
+    priv nodes: Vec<Node> = []
+    /// The node after each one in its sequence or choice.
+    priv after: Vec<u32> = []
+    priv at: u64 = 0
+    priv groups: u32 = 0
+    priv marks: u32 = 0
+    priv depth: u64 = 0
+    /// Where the current pattern's steps begin.
+    priv base: u64 = 0
+    /// False once the pattern turns out to need `pkg/regex`.
+    priv ok: bool = true
+}
+
+/// Add `source` to the compiler's steps, unless it holds something only `pkg/regex` reads.
+priv fn compile(mut c: Compiler, source: str, fold: bool) -> Option<Program> {
+    c.nodes.clear()
+    c.after.clear()
+    c.at = 0
+    c.groups = 0
+    c.marks = 0
+    c.depth = 0
+    c.base = c.out.steps.len()
+    c.ok = true
+    let flag = fold
+    let root = parse_choice(mut c, source, mut flag)
+    if !c.ok || c.at < source.len() { return .None }
+    let any = First { ascii: CharSet { low: std.u64.MAX, high: std.u64.MAX, wide: 7 }, empty: true }
+    let last = add_step(mut c, .Match, any)
+    let start = emit(mut c, root, last)
+    if !c.ok { return .None }
+    .Some(Program { start, marks: c.marks, groups: c.groups + 1 })
+}
+
+priv fn add_node(mut c: Compiler, node: Node) -> u32 {
+    c.nodes.push(node)
+    c.after.push(NO_STEP)
+    (c.nodes.len() - 1).to_u32()
+}
+
+/// Give up on the pattern.
+priv fn give_up(mut c: Compiler) -> u32 {
+    c.ok = false
+    0
+}
+
+priv fn parse_choice(mut c: Compiler, src: [u8], mut fold: bool) -> u32 {
+    let first = parse_sequence(mut c, src, mut fold)
+    let last = first
+    while c.ok && c.at < src.len() && src[c.at] == '|' {
+        c.at += 1
+        let arm = parse_sequence(mut c, src, mut fold)
+        c.after[last.to_u64()] = arm
+        last = arm
+    }
+    if last == first { first } else { add_node(mut c, .Choice { first }) }
+}
+
+priv fn parse_sequence(mut c: Compiler, src: [u8], mut fold: bool) -> u32 {
+    let first = NO_STEP
+    let last = NO_STEP
+    while c.ok && c.at < src.len() && src[c.at] != '|' && src[c.at] != ')' {
+        let wide = src[c.at] >= 128
+        let item = parse_item(mut c, src, mut fold)
+        if !c.ok { return 0 }
+        if c.nodes[item.to_u64()] is .Nothing { continue }
+        let repeated = c.at < src.len() && is_repeat(src[c.at])
+        if wide && repeated { return give_up(mut c) }
+        // Join texts that follow each other.
+        if !repeated && last != NO_STEP && c.nodes[last.to_u64()] is .Text { at, len } {
+            if c.nodes[item.to_u64()] is .Text { at: more, len: extra } {
+                if at + len == more {
+                    c.nodes[last.to_u64()] = .Text { at, len: len + extra }
+                    continue
+                }
+            }
+        }
+        if repeated { parse_repeat(mut c, src, item) }
+        if first == NO_STEP { first = item } else { c.after[last.to_u64()] = item }
+        last = item
+    }
+    if first == NO_STEP { return add_node(mut c, .Nothing) }
+    add_node(mut c, .Sequence { first })
+}
+
+priv fn is_repeat(b: u8) -> bool { b == '*' || b == '+' || b == '?' || b == '{' }
+
+/// Read the repeat at the cursor and wrap `item` in it.
+priv fn parse_repeat(mut c: Compiler, src: [u8], item: u32) {
+    let min: u32 = 0
+    let max: u32 = NO_LIMIT
+    let b = src[c.at]
+    c.at += 1
+    if b == '+' { min = 1 }
+    if b == '?' { max = 1 }
+    if b == '{' {
+        min = parse_count(mut c, src)
+        max = min
+        if c.at < src.len() && src[c.at] == ',' {
+            c.at += 1
+            max = if c.at < src.len() && src[c.at] == '}' { NO_LIMIT } else { parse_count(mut c, src) }
+        }
+        if c.at >= src.len() || src[c.at] != '}' || max < min { c.ok = false }
+        c.at += 1
+    }
+    let lazy = c.at < src.len() && src[c.at] == '?'
+    if lazy { c.at += 1 }
+    if c.at < src.len() && is_repeat(src[c.at]) { c.ok = false }
+    match c.nodes[item.to_u64()] {
+        .Start | .End | .WordEdge { .. } => c.ok = false,
+        node => {
+            let body = add_node(mut c, node)
+            c.nodes[item.to_u64()] = .Repeat { body, min, max, lazy }
+        },
+    }
+}
+
+/// A repeat count. Go takes none above 1000.
+priv fn parse_count(mut c: Compiler, src: [u8]) -> u32 {
+    let from = c.at
+    let count: u32 = 0
+    while c.at < src.len() && src[c.at] >= '0' && src[c.at] <= '9' && count <= 1000 {
+        count = count * 10 + (src[c.at] - '0').to_u32()
+        c.at += 1
+    }
+    if c.at == from || count > 1000 { c.ok = false }
+    count
+}
+
+priv fn parse_item(mut c: Compiler, src: [u8], mut fold: bool) -> u32 {
+    let b = src[c.at]
+    if is_repeat(b) { return give_up(mut c) }
+    if b == '(' { return parse_group(mut c, src, mut fold) }
+    if b == '[' { return parse_class(mut c, src, fold) }
+    if b >= 128 {
+        if fold { return give_up(mut c) }
+        let width = std.text.scalar_len(b)
+        let at = c.out.text.len().to_u32()
+        for i in 0..width { c.out.text.push(src[c.at + i]) }
+        c.at += width
+        return add_node(mut c, .Text { at, len: width.to_u32() })
+    }
+    c.at += 1
+    match b {
+        '^' => add_node(mut c, .Start),
+        '$' => add_node(mut c, .End),
+        '.' => {
+            let any = CharSet { low: std.u64.MAX ^ (1u64 << 10), high: std.u64.MAX, wide: 7 }
+            add_class(mut c, any)
+        },
+        '\\' => {
+            if c.at >= src.len() { return give_up(mut c) }
+            let name = src[c.at]
+            c.at += 1
+            if name == 'b' || name == 'B' { return add_node(mut c, .WordEdge { negated: name == 'B' }) }
+            if name == 'A' { return add_node(mut c, .Start) }
+            if name == 'z' { return add_node(mut c, .End) }
+            if named_class(name, fold) is .Some(set) { return add_class(mut c, set) }
+            let .Some(meant) = escaped(mut c, src, name) else { return give_up(mut c) }
+            add_char(mut c, meant, fold)
+        },
+        _ => add_char(mut c, b, fold),
+    }
+}
+
+/// The character after a `\` whose name was just read.
+priv fn escaped(mut c: Compiler, src: [u8], name: u8) -> Option<u8> {
+    match name {
+        'a' => .Some(7),
+        't' => .Some(9),
+        'n' => .Some(10),
+        'v' => .Some(11),
+        'f' => .Some(12),
+        'r' => .Some(13),
+        'x' => {
+            if c.at + 1 >= src.len() { return .None }
+            let .Some(high) = hex_digit(src[c.at]) else { return .None }
+            let .Some(low) = hex_digit(src[c.at + 1]) else { return .None }
+            c.at += 2
+            if high < 8 { .Some(high * 16 + low) } else { .None }
+        },
+        _ => if name < 128 && !is_alphanumeric(name) { .Some(name) } else { .None },
+    }
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let lower = b | 32
+    if lower >= 'a' && lower <= 'f' { .Some(lower - 'a' + 10) } else { .None }
+}
+
+priv fn parse_group(mut c: Compiler, src: [u8], mut fold: bool) -> u32 {
+    c.at += 1
+    let inner = fold
+    let slot: u32 = 0
+    if c.at < src.len() && src[c.at] == '?' {
+        c.at += 1
+        let on = true
+        while c.at < src.len() && (src[c.at] == 'i' || src[c.at] == '-') {
+            if src[c.at] == '-' { on = false } else { inner = on }
+            c.at += 1
+        }
+        if c.at >= src.len() { return give_up(mut c) }
+        c.at += 1
+        if src[c.at - 1] == ')' {
+            fold = inner
+            return add_node(mut c, .Nothing)
+        }
+        if src[c.at - 1] != ':' { return give_up(mut c) }
+    } else {
+        c.groups += 1
+        slot = c.groups
+    }
+    c.depth += 1
+    if c.depth > MAX_DEPTH { return give_up(mut c) }
+    let body = parse_choice(mut c, src, mut inner)
+    c.depth -= 1
+    if c.at >= src.len() || src[c.at] != ')' { return give_up(mut c) }
+    c.at += 1
+    // A group is a node of its own even when it is empty, so that a repeat can follow it.
+    add_node(mut c, .Group { body, slot })
+}
+
+priv fn parse_class(mut c: Compiler, src: [u8], fold: bool) -> u32 {
+    c.at += 1
+    let negated = c.at < src.len() && src[c.at] == '^'
+    if negated { c.at += 1 }
+    let set = CharSet {}
+    let first = true
+    while c.at < src.len() && (first || src[c.at] != ']') {
+        first = false
+        if c.at + 1 < src.len() {
+            if src[c.at] == '[' && src[c.at + 1] == ':' { return give_up(mut c) }
+            if src[c.at] == '\\' && named_class(src[c.at + 1], fold) is .Some(named) {
+                set = join(set, named)
+                c.at += 2
+                continue
+            }
+        }
+        let .Some(from) = class_char(mut c, src) else { return give_up(mut c) }
+        let to = from
+        if c.at + 1 < src.len() && src[c.at] == '-' && src[c.at + 1] != ']' {
+            c.at += 1
+            let .Some(end) = class_char(mut c, src) else { return give_up(mut c) }
+            to = end
+        }
+        if to < from { return give_up(mut c) }
+        for b in from.to_u64()..to.to_u64() + 1 { set = with_byte(set, b.to_u8()) }
+    }
+    if c.at >= src.len() { return give_up(mut c) }
+    c.at += 1
+    if fold { set = folded(set) }
+    if negated { set = inverted(set) }
+    add_class(mut c, set)
+}
+
+priv fn class_char(mut c: Compiler, src: [u8]) -> Option<u8> {
+    let b = src[c.at]
+    c.at += 1
+    if b >= 128 { return .None }
+    if b != '\\' { return .Some(b) }
+    if c.at >= src.len() { return .None }
+    c.at += 1
+    escaped(mut c, src, src[c.at - 1])
+}
+
+priv fn add_char(mut c: Compiler, b: u8, fold: bool) -> u32 {
+    if fold && is_alphanumeric(b) && b > '9' { return add_class(mut c, folded(with_byte(CharSet {}, b))) }
+    let at = c.out.text.len().to_u32()
+    c.out.text.push(b)
+    add_node(mut c, .Text { at, len: 1 })
+}
+
+priv fn add_class(mut c: Compiler, set: CharSet) -> u32 {
+    let id = intern_set(mut c, set)
+    add_node(mut c, .Class { set: id })
+}
+
+priv fn intern_set(mut c: Compiler, set: CharSet) -> u32 {
+    for i in 0..c.out.sets.len() { if c.out.sets[i] == set { return i.to_u32() } }
+    c.out.sets.push(set)
+    (c.out.sets.len() - 1).to_u32()
+}
+
+/// `\d`, `\w` and `\s`, which read ASCII only in Go, and their complements.
+priv fn named_class(name: u8, fold: bool) -> Option<CharSet> {
+    let set = match name | 32 {
+        'd' => CharSet { low: 0x03ff_0000_0000_0000 },
+        'w' => CharSet { low: 0x03ff_0000_0000_0000, high: 0x07ff_fffe_87ff_fffe },
+        's' => CharSet { low: 0x0000_0001_0000_3600 },
+        _ => return .None,
+    }
+    if fold { set = folded(set) }
+    .Some(if name < 'a' { inverted(set) } else { set })
+}
+
+priv fn with_byte(set: CharSet, b: u8) -> CharSet {
+    if b < 64 {
+        CharSet { low: set.low | (1u64 << b.to_u64()), ..set }
+    } else {
+        CharSet { high: set.high | (1u64 << (b.to_u64() - 64)), ..set }
+    }
+}
+
+priv fn join(a: CharSet, b: CharSet) -> CharSet {
+    CharSet { low: a.low | b.low, high: a.high | b.high, wide: a.wide | b.wide }
+}
+
+priv fn inverted(set: CharSet) -> CharSet {
+    CharSet { low: set.low ^ std.u64.MAX, high: set.high ^ std.u64.MAX, wide: set.wide ^ 7 }
+}
+
+/// Add the other case of every letter.
+priv fn folded(set: CharSet) -> CharSet {
+    let upper = set.high & 0x07ff_fffe
+    let lower = set.high & 0x07ff_fffe_0000_0000
+    let high = set.high | (upper << 32) | (lower >> 32)
+    let wide = set.wide
+    if high & (1u64 << 51) != 0 { wide = wide | WIDE_LONG_S }
+    if high & (1u64 << 43) != 0 { wide = wide | WIDE_KELVIN }
+    CharSet { low: set.low, high, wide }
+}
+
+@inline
+priv fn holds_ascii(set: CharSet, b: u8) -> bool {
+    if b < 64 { (set.low >> b.to_u64()) & 1 == 1 } else { (set.high >> (b.to_u64() - 64)) & 1 == 1 }
+}
+
+priv fn either(a: First, b: First) -> First { First { ascii: join(a.ascii, b.ascii), empty: a.empty || b.empty } }
+
+priv fn add_step(mut c: Compiler, step: Step, first: First) -> u32 {
+    if c.out.steps.len() - c.base > MAX_STEPS { c.ok = false }
+    c.out.steps.push(step)
+    c.out.firsts.push(first)
+    (c.out.steps.len() - 1).to_u32()
+}
+
+/// `next` behind a mark, for a step that a search can reach in more than one way.
+priv fn marked(mut c: Compiler, next: u32) -> u32 {
+    if c.out.steps[next.to_u64()] is .Mark { .. } | .Match { return next }
+    let bit = c.marks
+    c.marks += 1
+    let first = c.out.firsts[next.to_u64()]
+    add_step(mut c, .Mark { bit, next }, first)
+}
+
+/// Add the steps of `id` with `next` to follow, returning where they start.
+priv fn emit(mut c: Compiler, id: u32, next: u32) -> u32 {
+    if !c.ok { return next }
+    let after = c.out.firsts[next.to_u64()]
+    match c.nodes[id.to_u64()] {
+        .Nothing => next,
+        .Text { at, len } => {
+            let first = First { ascii: text_first(c.out.text[at.to_u64()]) }
+            add_step(mut c, .Text { at, len, next }, first)
+        },
+        .Class { set } => {
+            let first = First { ascii: c.out.sets[set.to_u64()] }
+            add_step(mut c, .Class { set, next }, first)
+        },
+        .Start => add_step(mut c, .Start { next }, after),
+        .End => add_step(mut c, .End { next }, First { empty: true }),
+        .WordEdge { negated } => add_step(mut c, .WordEdge { negated, next }, after),
+        .Sequence { first } => emit_sequence(mut c, first, next),
+        .Choice { first } => emit_choice(mut c, first, next),
+        .Group { body, slot } => {
+            if slot == 0 { return emit(mut c, body, next) }
+            let close = add_step(mut c, .Save { slot: slot * 2 + 1, next }, after)
+            let start = emit(mut c, body, close)
+            let first = c.out.firsts[start.to_u64()]
+            add_step(mut c, .Save { slot: slot * 2, next: start }, first)
+        },
+        .Repeat { body, min, max, lazy } => emit_repeat(mut c, body, min, max, lazy, next),
+    }
+}
+
+/// The set a text starts with. A byte outside ASCII stands for all of them.
+priv fn text_first(b: u8) -> CharSet { if b < 128 { with_byte(CharSet {}, b) } else { CharSet { wide: 7 } } }
+
+priv fn emit_sequence(mut c: Compiler, id: u32, next: u32) -> u32 {
+    let rest = c.after[id.to_u64()]
+    let then = if rest == NO_STEP { next } else { emit_sequence(mut c, rest, next) }
+    emit(mut c, id, then)
+}
+
+priv fn emit_choice(mut c: Compiler, id: u32, next: u32) -> u32 {
+    let end = marked(mut c, next)
+    let arms: Vec<u32> = []
+    let first = First {}
+    let arm = id
+    while arm != NO_STEP {
+        let start = emit(mut c, arm, end)
+        arms.push(start)
+        first = either(first, c.out.firsts[start.to_u64()])
+        arm = c.after[arm.to_u64()]
+    }
+    if arms.len() == 2 { return add_step(mut c, .Split { first: arms[0], second: arms[1] }, first) }
+    if arms.len() > 6 { return emit_switch(mut c, arms, first) }
+    let from = c.out.arms.len().to_u32()
+    for start in arms { c.out.arms.push(start) }
+    c.out.arms.push(NO_STEP)
+    add_step(mut c, .Choice { arms: from }, first)
+}
+
+/// List the arms worth trying for each byte.
+priv fn emit_switch(mut c: Compiler, arms: Vec<u32>, first: First) -> u32 {
+    let row = c.out.rows.len().to_u32()
+    let nothing = c.out.arms.len().to_u32()
+    c.out.arms.push(NO_STEP)
+    for b in 0..128u64 {
+        if !holds_ascii(first.ascii, b.to_u8()) {
+            c.out.rows.push(nothing)
+            continue
+        }
+        c.out.rows.push(c.out.arms.len().to_u32())
+        for arm in arms {
+            if holds_ascii(c.out.firsts[arm.to_u64()].ascii, b.to_u8()) { c.out.arms.push(arm) }
+        }
+        c.out.arms.push(NO_STEP)
+    }
+    let wide = c.out.arms.len().to_u32()
+    for arm in arms { if c.out.firsts[arm.to_u64()].ascii.wide != 0 { c.out.arms.push(arm) } }
+    c.out.arms.push(NO_STEP)
+    for _b in 128..256u64 { c.out.rows.push(wide) }
+    c.out.rows.push(c.out.arms.len().to_u32())
+    for arm in arms { if c.out.firsts[arm.to_u64()].empty { c.out.arms.push(arm) } }
+    c.out.arms.push(NO_STEP)
+    add_step(mut c, .Switch { row }, first)
+}
+
+priv fn emit_repeat(mut c: Compiler, body: u32, min: u32, max: u32, lazy: bool, next: u32) -> u32 {
+    if max == 0 { return next }
+    if min == 1 && max == 1 { return emit(mut c, body, next) }
+    let end = marked(mut c, next)
+    let after = c.out.firsts[end.to_u64()]
+    if single_class(mut c, body) is .Some(set) {
+        let first = First { ascii: c.out.sets[set.to_u64()] }
+        if min == 0 { first = either(first, after) }
+        return if lazy {
+            add_step(mut c, .LazyRun { set, min, max, next: end }, first)
+        } else {
+            add_step(mut c, .Run { set, min, max, next: end }, first)
+        }
+    }
+    let start = end
+    let copies = min
+    if max == NO_LIMIT {
+        // Like Go, read `x{n,}` as copies of `x` and an `x+`, and `x*` as `(x+)?` when `x` can be
+        // empty.
+        let inside = either(node_first(c, body, after), after)
+        let head = add_step(mut c, .Match, inside)
+        let bit = c.marks
+        c.marks += 1
+        let again = add_step(mut c, .Mark { bit, next: head }, inside)
+        let loop_start = emit(mut c, body, again)
+        c.out.steps[head.to_u64()] = split_step(loop_start, end, lazy)
+        if min == 0 {
+            if can_be_empty(c, body) {
+                return add_step(mut c, split_step(loop_start, end, lazy), inside)
+            }
+            return again
+        }
+        start = loop_start
+        copies = min - 1
+    } else {
+        for _i in min..max {
+            let once = emit(mut c, body, start)
+            if !c.ok { return next }
+            let first = either(c.out.firsts[once.to_u64()], after)
+            start = add_step(mut c, split_step(once, end, lazy), first)
+        }
+    }
+    for _i in 0..copies {
+        if !c.ok { return next }
+        start = emit(mut c, body, start)
+    }
+    start
+}
+
+priv fn split_step(body: u32, end: u32, lazy: bool) -> Step {
+    if lazy { .Split { first: end, second: body } } else { .Split { first: body, second: end } }
+}
+
+/// The class `id` stands for when it is a single character.
+priv fn single_class(mut c: Compiler, id: u32) -> Option<u32> {
+    match c.nodes[id.to_u64()] {
+        .Class { set } => .Some(set),
+        .Text { at, len } => {
+            let b = c.out.text[at.to_u64()]
+            if len == 1 && b < 128 { .Some(intern_set(mut c, with_byte(CharSet {}, b))) } else { .None }
+        },
+        .Group { body, slot } => {
+            if slot != 0 { return .None }
+            single_class(mut c, body)
+        },
+        .Sequence { first } => {
+            if c.after[first.to_u64()] != NO_STEP { return .None }
+            single_class(mut c, first)
+        },
+        _ => .None,
+    }
+}
+
+/// What `id` can start with when `after` follows it.
+priv fn node_first(c: Compiler, id: u32, after: First) -> First {
+    match c.nodes[id.to_u64()] {
+        .Nothing | .Start | .WordEdge { .. } => after,
+        .End => First { empty: true },
+        .Text { at, .. } => First { ascii: text_first(c.out.text[at.to_u64()]) },
+        .Class { set } => First { ascii: c.out.sets[set.to_u64()] },
+        .Sequence { first } => sequence_first(c, first, after),
+        .Choice { first } => {
+            let all = First {}
+            let arm = first
+            while arm != NO_STEP {
+                all = either(all, node_first(c, arm, after))
+                arm = c.after[arm.to_u64()]
+            }
+            all
+        },
+        .Group { body, .. } => node_first(c, body, after),
+        .Repeat { body, min, max, .. } => {
+            if max == 0 { return after }
+            let once = node_first(c, body, after)
+            if min == 0 { either(once, after) } else { once }
+        },
+    }
+}
+
+priv fn sequence_first(c: Compiler, id: u32, after: First) -> First {
+    let rest = c.after[id.to_u64()]
+    node_first(c, id, if rest == NO_STEP { after } else { sequence_first(c, rest, after) })
+}
+
+priv fn can_be_empty(c: Compiler, id: u32) -> bool {
+    match c.nodes[id.to_u64()] {
+        .Nothing | .Start | .End | .WordEdge { .. } => true,
+        .Text { .. } | .Class { .. } => false,
+        .Sequence { first } => {
+            let item = first
+            while item != NO_STEP {
+                if !can_be_empty(c, item) { return false }
+                item = c.after[item.to_u64()]
+            }
+            true
+        },
+        .Choice { first } => {
+            let arm = first
+            while arm != NO_STEP {
+                if can_be_empty(c, arm) { return true }
+                arm = c.after[arm.to_u64()]
+            }
+            false
+        },
+        .Group { body, .. } => can_be_empty(c, body),
+        .Repeat { body, min, .. } => min == 0 || can_be_empty(c, body),
+    }
+}

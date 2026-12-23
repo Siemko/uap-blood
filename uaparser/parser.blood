@@ -54,18 +54,20 @@ pub fn Parser.new(move options: Options) -> Parser fails { Error } {
         .Some(given) => given.clone(),
         .None => RegexDefinitions.embedded()?,
     }
+    let ua_steps = Compiler {}
     let ua: Vec<Rule> = Vec.with_capacity(defs.ua.len())
     for p in defs.ua {
-        ua.push(rule(p.regex_flag, p.regex, [
+        ua.push(rule(mut ua_steps, p.regex_flag, p.regex, [
             or_group(p.family_replacement, "$1"),
             or_group(p.v1_replacement, "$2"),
             or_group(p.v2_replacement, "$3"),
             or_group(p.v3_replacement, "$4"),
         ])?)
     }
+    let os_steps = Compiler {}
     let os: Vec<Rule> = Vec.with_capacity(defs.os.len())
     for p in defs.os {
-        os.push(rule(p.regex_flag, p.regex, [
+        os.push(rule(mut os_steps, p.regex_flag, p.regex, [
             or_group(p.os_replacement, "$1"),
             or_group(p.v1_replacement, "$2"),
             or_group(p.v2_replacement, "$3"),
@@ -73,9 +75,10 @@ pub fn Parser.new(move options: Options) -> Parser fails { Error } {
             or_group(p.v4_replacement, "$5"),
         ])?)
     }
+    let device_steps = Compiler {}
     let device: Vec<Rule> = Vec.with_capacity(defs.device.len())
     for p in defs.device {
-        device.push(rule(p.regex_flag, p.regex, [
+        device.push(rule(mut device_steps, p.regex_flag, p.regex, [
             or_group(p.device_replacement, "$1"),
             p.brand_replacement.clone(),
             or_group(p.model_replacement, "$1"),
@@ -96,9 +99,9 @@ pub fn Parser.new(move options: Options) -> Parser fails { Error } {
             match_idx_not_ok: std.num.max(options.match_idx_not_ok, 0).to_u64(),
             debug: options.debug,
         },
-        ua_rules: rule_set(move ua, 4, false, move ua_cache),
-        os_rules: rule_set(move os, 5, false, move os_cache),
-        device_rules: rule_set(move device, 3, true, move device_cache),
+        ua_rules: rule_set(move ua, move ua_steps.out, 4, false, move ua_cache),
+        os_rules: rule_set(move os, move os_steps.out, 5, false, move os_cache),
+        device_rules: rule_set(move device, move device_steps.out, 3, true, move device_cache),
     }
 }
 

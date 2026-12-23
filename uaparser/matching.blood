@@ -3,10 +3,14 @@ namespace uaparser
 
 /// A pattern with a template for each field, the family first.
 priv struct Rule {
+    /// For the set's own engine, unless only `pkg/regex` reads the pattern or a template.
+    priv program: Option<Program>
+    /// The same for `pkg/regex`.
     priv source: str
     /// Every match holds a word of each group.
     priv words: Vec<Vec<str>>
     priv templates: Vec<str>
+    priv pieces: Vec<Vec<Piece>>
     priv matches: Atomic<u64>
 }
 
@@ -24,7 +28,8 @@ priv struct Fields {
 /// The patterns of one lookup, and the order to try them in.
 priv struct RuleSet {
     priv rules: Vec<Rule>
-    /// One for each rule.
+    priv steps: Steps
+    /// One for each rule, for `pkg/regex`.
     priv programs: Vec<Mutex<Vec<Shared<regex.Pike>>>>
     priv keywords: Keywords
     priv order: Mutex<Vec<u64>>
@@ -37,9 +42,18 @@ priv struct RuleSet {
     priv trim: bool
 }
 
-priv fn rule(flags: str, expr: str, move templates: Vec<str>) -> Rule fails { Error } {
-    let (source, words) = check_regex(flags, expr)?
-    Rule { source, words, templates, matches: Atomic.new(0) }
+priv fn rule(mut c: Compiler, flags: str, expr: str, move templates: Vec<str>) -> Rule fails { Error } {
+    let body = go_syntax(expr)
+    let words = required_words(body)
+    let pieces: Vec<Vec<Piece>> = Vec.with_capacity(templates.len())
+    for template in templates { if read_template(template) is .Some(read) { pieces.push(read) } }
+    let program: Option<Program> = .None
+    if pieces.len() == templates.len() && (flags.is_empty() || flags == "i") {
+        program = compile(mut c, expr, !flags.is_empty())
+    }
+    let source = if flags.is_empty() { move body } else { "(?$flags)$body" }
+    if program is .None { check_regex(source, expr)? }
+    Rule { program, source, words, templates, pieces, matches: Atomic.new(0) }
 }
 
 /// `text`, or `fallback` when a definition leaves the replacement out.
@@ -47,7 +61,7 @@ priv fn or_group(text: str, fallback: str) -> str {
     if text.is_empty() { fallback.clone() } else { text.clone() }
 }
 
-priv fn rule_set(move rules: Vec<Rule>, width: u64, trim: bool, move answers: ArcCache) -> RuleSet {
+priv fn rule_set(move rules: Vec<Rule>, move steps: Steps, width: u64, trim: bool, move answers: ArcCache) -> RuleSet {
     let order: Vec<u64> = Vec.with_capacity(rules.len())
     let programs = Vec.new_linear<Mutex<Vec<Shared<regex.Pike>>>>()
     let words: Vec<Vec<Vec<str>>> = Vec.with_capacity(rules.len())
@@ -60,6 +74,7 @@ priv fn rule_set(move rules: Vec<Rule>, width: u64, trim: bool, move answers: Ar
     caches.push(move answers)
     RuleSet {
         rules,
+        steps,
         programs,
         keywords: keywords_new(words),
         order: Mutex.new(move order),
@@ -103,15 +118,14 @@ priv fn search_and_keep(set: RuleSet, line: str, config: Config) -> Fields {
 /// `Other`, and like uap-go the other fields keep what the last matching rule gave them.
 priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     let fields: Vec<str> = []
-    // Scratch memory for all the patterns tried, made with the first of them.
-    let work: Vec<regex.PikeWork> = []
+    let scratch = Scratch {}
     let wanted = candidates(set.keywords, keyword_text(line))
     if config.use_sort {
         // Searching a copy keeps the lock short and a concurrent sort out of the way.
         let order = set.order.with { mut order => order.clone() }
         for i in 0..order.len() {
             if !is_candidate(wanted, order[i]) { continue }
-            if apply_rule(set, order[i], line, mut work, mut fields) {
+            if apply_rule(set, order[i], line, mut scratch, mut fields) {
                 note_position(set, i, config)
                 return fields
             }
@@ -119,7 +133,7 @@ priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     } else {
         for i in 0..set.rules.len() {
             if !is_candidate(wanted, i) { continue }
-            if apply_rule(set, i, line, mut work, mut fields) {
+            if apply_rule(set, i, line, mut scratch, mut fields) {
                 note_position(set, i, config)
                 return fields
             }
@@ -135,21 +149,34 @@ priv fn apply_rule(
     set: RuleSet,
     index: u64,
     line: str,
-    mut work: Vec<regex.PikeWork>,
+    mut scratch: Scratch,
     mut fields: Vec<str>,
 ) -> bool {
+    if set.rules[index].program is .Some(program) {
+        if line.len() <= MAX_LINE {
+            if !search(set.steps, program, line, mut scratch) { return false }
+            fields.clear()
+            for pieces in set.rules[index].pieces { fields.push(fill(pieces, line, scratch.slots)) }
+            return named(set, index, mut fields)
+        }
+    }
     let .Some(program) = compiled(set.programs[index], set.rules[index].source) else { return false }
     let found = program.with { p =>
-        if work.is_empty() { work.push(p.work()) }
-        regex.captures(p, mut work[0], line)
+        let work = p.work()
+        regex.captures(p, mut work, line)
     }
     Shared.release(move program)
     let .Some(captures) = move found else { return false }
     fields.clear()
     for template in set.rules[index].templates {
-        let expanded = std.text.from_utf8_lossy(regex.expand_template(template, line, captures).view_of())
-        if set.trim { fields.push(trim_space(expanded)) } else { fields.push(move expanded) }
+        fields.push(std.text.from_utf8_lossy(regex.expand_template(template, line, captures).view_of()))
     }
+    named(set, index, mut fields)
+}
+
+/// Finish the fields of a match, and tell whether it named a family.
+priv fn named(set: RuleSet, index: u64, mut fields: Vec<str>) -> bool {
+    if set.trim { for i in 0..fields.len() { fields[i] = trim_space(fields[i]) } }
     if fields[0].is_empty() { return false }
     count_match(set.rules[index])
     true
@@ -184,6 +211,7 @@ priv fn match_count(r: Rule) -> u64 { r.matches.load(.Relaxed) }
 
 /// Go's `strings.TrimSpace`, which also trims Unicode white space.
 priv fn trim_space(s: str) -> str {
+    if s.is_empty() || (is_plain(s.byte(0)) && is_plain(s.byte(s.len() - 1))) { return s.clone() }
     let start = s.len()
     let end: u64 = 0
     let at: u64 = 0
@@ -197,6 +225,8 @@ priv fn trim_space(s: str) -> str {
     }
     if end == 0 { "" } else { s[start..end].clone() }
 }
+
+priv fn is_plain(b: u8) -> bool { b > 32 && b < 128 }
 
 priv fn is_space(c: u32) -> bool {
     match c {

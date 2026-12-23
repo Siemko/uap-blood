@@ -2,7 +2,8 @@
 namespace uaparser
 
 priv fn found(expr: str, line: str) -> str {
-    let (source, _) = try { check_regex("", expr)? } catch { e => return std.text.show(e) }
+    let source = go_syntax(expr)
+    if try { check_regex(source, expr)? } is .Err(e) { return std.text.show(e) }
     let p = Mutex.new(Vec.new_linear<Shared<regex.Pike>>())
     defer close_program(move p)
     let .Some(program) = compiled(p, source) else { return "too large" }
@@ -57,9 +58,19 @@ test "every embedded pattern compiles" {
     for d in defs.os { sources.push((d.regex_flag.clone(), d.regex.clone())) }
     for d in defs.device { sources.push((d.regex_flag.clone(), d.regex.clone())) }
     for (flags, expr) in sources {
-        let (source, _) = check_regex(flags, expr)?
+        let source = if flags.is_empty() { go_syntax(expr) } else { "(?$flags)${go_syntax(expr)}" }
         let _ = regex.pike_from_parsed(regex.parse_runtime(source)?)?
     }
+}
+
+test "the engine reads every embedded pattern and template" {
+    let defs = RegexDefinitions.embedded()?
+    let c = Compiler {}
+    let left: Vec<str> = []
+    for d in defs.ua { if rule(mut c, d.regex_flag, d.regex, [d.family_replacement.clone()])?.program is .None { left.push(d.regex.clone()) } }
+    for d in defs.os { if rule(mut c, d.regex_flag, d.regex, [d.os_replacement.clone()])?.program is .None { left.push(d.regex.clone()) } }
+    for d in defs.device { if rule(mut c, d.regex_flag, d.regex, [d.device_replacement.clone(), d.brand_replacement.clone(), d.model_replacement.clone()])?.program is .None { left.push(d.regex.clone()) } }
+    assert left.is_empty()
 }
 
 test "a pattern too large to compile is refused at once" {

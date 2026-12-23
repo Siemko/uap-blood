@@ -1,0 +1,56 @@
+/// Replacement templates such as `Opera $1`, read once and filled for every match.
+namespace uaparser
+
+/// Some text, and then the group whose match follows it, if any.
+priv struct Piece {
+    priv text: str
+    priv group: u32 = NO_STEP
+}
+
+/// Split `template`, or `None` when it uses more of Go's syntax than `$1`.
+priv fn read_template(template: str) -> Option<Vec<Piece>> {
+    let out: Vec<Piece> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < template.len() {
+        if template.byte(at) != '$' {
+            at += 1
+            continue
+        }
+        let text = template[start..at].clone()
+        at += 1
+        if at == template.len() || template.byte(at) < '0' || template.byte(at) > '9' { return .None }
+        let group = (template.byte(at) - '0').to_u32()
+        at += 1
+        // In Go `$1x` is a group with the name `1x`.
+        if at < template.len() {
+            let b = template.byte(at)
+            if is_alphanumeric(b) || b == '_' || b >= 128 { return .None }
+        }
+        out.push(Piece { text, group })
+        start = at
+    }
+    if start < template.len() || out.is_empty() { out.push(Piece { text: template[start..].clone() }) }
+    .Some(out)
+}
+
+/// Fill a template from the groups a search left in `slots`.
+priv fn fill(pieces: Vec<Piece>, line: str, slots: Vec<u32>) -> str {
+    if pieces.len() == 1 {
+        if pieces[0].group == NO_STEP { return pieces[0].text.clone() }
+        if pieces[0].text.is_empty() { return group_text(line, slots, pieces[0].group).clone() }
+    }
+    let out = ""
+    for piece in pieces {
+        out.push(piece.text)
+        if piece.group != NO_STEP { out.push(group_text(line, slots, piece.group)) }
+    }
+    out
+}
+
+/// What `group` matched, which is nothing when it took no part.
+priv fn group_text(line: str, slots: Vec<u32>, group: u32) -> str from { line } {
+    let i = group.to_u64() * 2
+    if i >= slots.len() || slots[i + 1] == NO_STEP { return line[0..0] }
+    line[slots[i].to_u64()..slots[i + 1].to_u64()]
+}
