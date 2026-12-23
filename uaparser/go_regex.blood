@@ -3,15 +3,48 @@
 /// `[`, `&&`, `--` and `~~` a meaning inside a class.
 namespace uaparser
 
-/// Compile `expr` with Go's `(?flags)` prefix, also returning the words a match must hold.
-priv fn compile_regex(flags: str, expr: str) -> (regex.Matcher, Vec<str>) fails { Error } {
-    let source = if flags.is_empty() { go_syntax(expr) } else { "(?$flags)${go_syntax(expr)}" }
+/// Check `expr` with Go's `(?flags)` prefix, returning what to compile and the words a match must
+/// hold.
+priv fn check_regex(flags: str, expr: str) -> (str, Vec<Vec<str>>) fails { Error } {
+    let body = go_syntax(expr)
+    let words = required_words(body)
+    let source = if flags.is_empty() { move body } else { "(?$flags)$body" }
     try {
         let parsed = regex.parse_runtime(source)?
-        (regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?, required_words(parsed))
+        if may_be_too_large(source) { let _ = regex.pike_from_parsed(parsed)? }
     } catch {
         regex.Refused { why, .. } => fail Error.Regex { regex: expr.clone(), why },
     }
+    (source, words)
+}
+
+/// Compiling fails on a program of more than two million steps, and on nothing else that parsed.
+/// A pattern that is long, or repeats something many times over, is compiled at once to find out.
+priv fn may_be_too_large(source: str) -> bool {
+    if source.len() > 500 || source.contains("){") || source.contains("}{") { return true }
+    let digits: u64 = 0
+    for b in std.bytes.of_str(source) {
+        digits = if b >= '0' && b <= '9' { digits + 1 } else { 0 }
+        if digits > 3 { return true }
+    }
+    false
+}
+
+/// The compiled `source`, to release after use. A `program` is compiled when a line first needs it
+/// and is empty until then: most programs never see a user agent for most of the patterns.
+priv fn compiled(program: Mutex<Vec<Shared<regex.Pike>>>, source: str) -> Option<Shared<regex.Pike>> {
+    program.with { mut slot =>
+        if slot.is_empty() {
+            if try { regex.pike_from_parsed(regex.parse_runtime(source)?)? } is .Ok(pike) {
+                slot.push(Shared.new(move pike))
+            }
+        }
+        if slot.is_empty() { .None } else { .Some(slot[0].share()) }
+    }
+}
+
+priv fn close_program(move program: Mutex<Vec<Shared<regex.Pike>>>) {
+    Mutex.into_inner(move program).drain_with { move pike => Shared.release(move pike) }
 }
 
 /// Rewrite a Go pattern so that `pkg/regex` reads it the way Go does.

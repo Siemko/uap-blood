@@ -1,13 +1,18 @@
 /// Tests for the parts uap-go gets from Go's `regexp`, `strings`, `yaml` and golang-lru.
 namespace uaparser
 
-priv fn found(pattern: str, line: str) -> str {
-    match (try compile_regex("", pattern)) {
-        .Ok((m, _)) => match m.captures(line) {
+priv fn found(expr: str, line: str) -> str {
+    let (source, _) = try { check_regex("", expr)? } catch { e => return std.text.show(e) }
+    let p = Mutex.new(Vec.new_linear<Shared<regex.Pike>>())
+    defer close_program(move p)
+    let .Some(program) = compiled(p, source) else { return "too large" }
+    defer Shared.release(move program)
+    program.with { m =>
+        let work = m.work()
+        match regex.captures(m, mut work, line) {
             .Some(c) => c.text(line, 0) ?? "",
             .None => "no match",
-        },
-        .Err(e) => std.text.show(e),
+        }
     }
 }
 
@@ -37,9 +42,29 @@ test "alternatives prefer the leftmost, then the first" {
 }
 
 test "flags apply to the whole pattern" {
-    let (m, _) = compile_regex("i", "(chrome)|x")?
-    assert m.captures("CHROME") is .Some(_)
-    assert m.captures("X") is .Some(_)
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let p = new_from_bytes("user_agent_parsers:\n  - regex: '(chrome)|(x)'\n    regex_flag: 'i'\n")?
+        defer Parser.close(move p)
+        assert p.parse_user_agent("CHROME").family == "CHROME"
+        assert p.parse_user_agent("X").major == "X"
+    }
+}
+
+test "every embedded pattern compiles" {
+    let defs = RegexDefinitions.embedded()?
+    let sources: Vec<(str, str)> = []
+    for d in defs.ua { sources.push((d.regex_flag.clone(), d.regex.clone())) }
+    for d in defs.os { sources.push((d.regex_flag.clone(), d.regex.clone())) }
+    for d in defs.device { sources.push((d.regex_flag.clone(), d.regex.clone())) }
+    for (flags, expr) in sources {
+        let (source, _) = check_regex(flags, expr)?
+        let _ = regex.pike_from_parsed(regex.parse_runtime(source)?)?
+    }
+}
+
+test "a pattern too large to compile is refused at once" {
+    assert may_be_too_large("(?:a{999}){999}") && may_be_too_large("a{9999}") && !may_be_too_large("a{999}b")
+    assert found("(?:(?:abc){999}){999}", "abc") != "no match"
 }
 
 test "a pattern that does not compile is an error" {
@@ -120,24 +145,24 @@ test "embedded definitions match the submodule" {
 
 test "a scan does not evict what the ARC cache saw twice" {
     let c = arc_new(4)?
-    arc_add(mut c, "hot", ["1"])
-    assert arc_get(mut c, "hot") == .Some(["1"])
-    for i in 0..20 { arc_add(mut c, "cold$i", ["0"]) }
+    arc_add(mut c, "hot", Fields { first: "1" })
+    assert arc_get(mut c, "hot") == .Some(Fields { first: "1" })
+    for i in 0..20 { arc_add(mut c, "cold$i", Fields { first: "0" }) }
     assert arc_len(c) == 4
-    assert arc_get(mut c, "hot") == .Some(["1"])
+    assert arc_get(mut c, "hot") == .Some(Fields { first: "1" })
     assert arc_get(mut c, "cold0") is .None
 }
 
 test "a key that returns after eviction raises the recent share" {
     let c = arc_new(2)?
-    arc_add(mut c, "a", ["a"])
+    arc_add(mut c, "a", Fields { first: "a" })
     let _ = arc_get(mut c, "a")
-    arc_add(mut c, "b", ["b"])
-    arc_add(mut c, "c", ["c"])
+    arc_add(mut c, "b", Fields { first: "b" })
+    arc_add(mut c, "c", Fields { first: "c" })
     assert arc_get(mut c, "b") is .None && c.target == 0
-    arc_add(mut c, "b", ["b"])
+    arc_add(mut c, "b", Fields { first: "b" })
     assert c.target == 1 && arc_len(c) == 2
-    assert arc_get(mut c, "b") == .Some(["b"])
+    assert arc_get(mut c, "b") == .Some(Fields { first: "b" })
 }
 
 test "the README example" {
@@ -152,19 +177,26 @@ test "the README example" {
 }
 
 test "a pattern's required words" {
-    assert required_words(regex.parse_runtime("(?i)(Chrome)/(\\d+)")?) == ["chrome"]
-    assert required_words(regex.parse_runtime("(Fennec|Phoenix)x?")?) == ["fennec", "phoenix"]
-    assert required_words(regex.parse_runtime("a?|[bc]")?).is_empty()
-    // A Kelvin sign folds to `k` and a long s to `s`, so neither letter is promised.
-    assert required_words(regex.parse_runtime("(?i)risk")?) == ["ri"]
+    assert required_words("(Chrome)/([0-9]+)") == [["chrome"]]
+    assert required_words("(Fennec|Phoenix)x?") == [["fennec", "phoenix"]]
+    assert required_words("Android.*(SM-[A-Z]+)(?: Build|/[(])?.*(?:Mobile)") == [["android"], ["sm-"], ["mobile"]]
+    assert required_words("a?|[bc]").is_empty()
+    assert required_words("Win[Dd]ows[ ]N\\.T+x.*[a-c]rv:9{0,2}zz") == [["windows n.t"], ["rv:"]]
+    assert required_words("abc{2}def{0}(?i:Ghi)(?P<n>jkl)") == [["abc"], ["ghi"]]
+    assert required_words("(abc)*def(?:ghi){0,2}[(]jkl") == [["def"], ["(jkl"]]
+    assert required_words("x(?i)(chrome)") == [["chrome"]]
+    assert required_words("(abc|(def)ghij)jkl") == [["abc", "ghij"], ["jkl"]]
+    assert required_words("^.{0,9}(bot|silk|^NING|A[(]x)") == [["bot", "silk", "ning", "a(x"]]
+    assert required_words("(chrome|)firefox|(?:x|yz)").is_empty()
 }
 
 test "keywords are found in any case, inside each other and at the ends" {
-    let k = keywords_new([["phone"], ["iphone", "ipad"], [], ["one"], ["zz"]])
-    assert candidates(k, "iPhone")[0] == 0b01111
-    assert candidates(k, "x iPaD")[0] == 0b00110
-    assert candidates(k, "ones")[0] == 0b01100
-    assert candidates(k, "")[0] == 0b00100
+    let k = keywords_new([[["phone"]], [["iphone", "ipad"]], [], [["one"]], [["zz"]], [["one"], ["iph"]]])
+    assert candidates(k, "iPhone")[0] == 0b101111
+    assert candidates(k, "x iPaD")[0] == 0b000110
+    assert candidates(k, "ones")[0] == 0b001100
+    assert candidates(k, "one one")[0] == 0b001100
+    assert candidates(k, "")[0] == 0b000100
 }
 
 test "a line that is not ASCII follows Unicode rules" {
@@ -174,4 +206,5 @@ test "a line that is not ASCII follows Unicode rules" {
     assert p.parse_user_agent("KéY").family == "KéY"
     assert p.parse_user_agent("\u{212a}ey").family == "\u{212a}ey"
     assert p.parse_user_agent("KeY").family == "KeY"
+    assert keyword_text("\u{17f}il\u{212a} é") == "silk é"
 }

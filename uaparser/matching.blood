@@ -1,31 +1,45 @@
 /// Trying one section's patterns in order until one names what it found.
 namespace uaparser
 
-/// A compiled pattern with a template for each field, the family first.
+/// A pattern with a template for each field, the family first.
 priv struct Rule {
-    priv matcher: regex.Matcher
-    /// Every match holds at least one of these, unless there are none.
-    priv words: Vec<str>
+    priv source: str
+    /// Every match holds a word of each group.
+    priv words: Vec<Vec<str>>
     priv templates: Vec<str>
     priv matches: Atomic<u64>
+}
+
+/// What a lookup found: the family, and as many of the others as the section has. Unlike a `Vec`
+/// this copies without allocating.
+@derive(Eq, Show)
+priv struct Fields {
+    priv first: str = ""
+    priv second: str = ""
+    priv third: str = ""
+    priv fourth: str = ""
+    priv fifth: str = ""
 }
 
 /// The patterns of one lookup, and the order to try them in.
 priv struct RuleSet {
     priv rules: Vec<Rule>
+    /// One for each rule.
+    priv programs: Vec<Mutex<Vec<Shared<regex.Pike>>>>
     priv keywords: Keywords
     priv order: Mutex<Vec<u64>>
     /// Matches found late in the order since the last sort.
     priv misses: Atomic<u64>
-    priv cache: Mutex<ArcCache>
+    /// One cache. Locking a `Mutex` moves its value, and a `Vec` is cheaper to move than the cache.
+    priv cache: Mutex<Vec<ArcCache>>
     /// How many fields a rule fills.
     priv width: u64
     priv trim: bool
 }
 
 priv fn rule(flags: str, expr: str, move templates: Vec<str>) -> Rule fails { Error } {
-    let (matcher, words) = compile_regex(flags, expr)?
-    Rule { matcher, words, templates, matches: Atomic.new(0) }
+    let (source, words) = check_regex(flags, expr)?
+    Rule { source, words, templates, matches: Atomic.new(0) }
 }
 
 /// `text`, or `fallback` when a definition leaves the replacement out.
@@ -35,39 +49,53 @@ priv fn or_group(text: str, fallback: str) -> str {
 
 priv fn rule_set(move rules: Vec<Rule>, width: u64, trim: bool, move answers: ArcCache) -> RuleSet {
     let order: Vec<u64> = Vec.with_capacity(rules.len())
-    let words: Vec<Vec<str>> = Vec.with_capacity(rules.len())
+    let programs = Vec.new_linear<Mutex<Vec<Shared<regex.Pike>>>>()
+    let words: Vec<Vec<Vec<str>>> = Vec.with_capacity(rules.len())
     for i in 0..rules.len() {
         order.push(i)
+        programs.push(Mutex.new(Vec.new_linear<Shared<regex.Pike>>()))
         words.push(rules[i].words.clone())
     }
+    let caches: Vec<ArcCache> = Vec.with_capacity(1)
+    caches.push(move answers)
     RuleSet {
         rules,
+        programs,
         keywords: keywords_new(words),
         order: Mutex.new(move order),
         misses: Atomic.new(0),
-        cache: Mutex.new(move answers),
+        cache: Mutex.new(move caches),
         width,
         trim,
     }
 }
 
 priv fn close_rule_set(move set: RuleSet) {
-    let RuleSet { order, cache, .. } = move set
+    let RuleSet { programs, order, cache, .. } = move set
+    programs.drain_with { move p => close_program(move p) }
     let _ = Mutex.into_inner(move order)
     let _ = Mutex.into_inner(move cache)
 }
 
 /// The fields for `line`, from the cache when it was asked for before.
-priv fn lookup(set: RuleSet, line: str, config: Config) -> Vec<str> {
+priv fn lookup(set: RuleSet, line: str, config: Config) -> Fields {
     if cached(set, line) is .Some(hit) { return hit }
     search_and_keep(set, line, config)
 }
 
-priv fn cached(set: RuleSet, line: str) -> Option<Vec<str>> { set.cache.with { mut c => arc_get(mut c, line) } }
+priv fn cached(set: RuleSet, line: str) -> Option<Fields> { set.cache.with { mut c => arc_get(mut c[0], line) } }
 
-priv fn search_and_keep(set: RuleSet, line: str, config: Config) -> Vec<str> {
-    let fields = find_fields(set, line, config)
-    set.cache.with { mut c => arc_add(mut c, line, fields.clone()) }
+priv fn search_and_keep(set: RuleSet, line: str, config: Config) -> Fields {
+    let found = find_fields(set, line, config)
+    while found.len() < 5 { found.push("") }
+    let fields = Fields {
+        first: found[0].clone(),
+        second: found[1].clone(),
+        third: found[2].clone(),
+        fourth: found[3].clone(),
+        fifth: found[4].clone(),
+    }
+    set.cache.with { mut c => arc_add(mut c[0], line, fields.clone()) }
     fields
 }
 
@@ -75,13 +103,15 @@ priv fn search_and_keep(set: RuleSet, line: str, config: Config) -> Vec<str> {
 /// `Other`, and like uap-go the other fields keep what the last matching rule gave them.
 priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     let fields: Vec<str> = []
-    let wanted = candidates(set.keywords, line)
+    // Scratch memory for all the patterns tried, made with the first of them.
+    let work: Vec<regex.PikeWork> = []
+    let wanted = candidates(set.keywords, keyword_text(line))
     if config.use_sort {
         // Searching a copy keeps the lock short and a concurrent sort out of the way.
         let order = set.order.with { mut order => order.clone() }
         for i in 0..order.len() {
             if !is_candidate(wanted, order[i]) { continue }
-            if apply_rule(set.rules[order[i]], line, set.trim, mut fields) {
+            if apply_rule(set, order[i], line, mut work, mut fields) {
                 note_position(set, i, config)
                 return fields
             }
@@ -89,7 +119,7 @@ priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     } else {
         for i in 0..set.rules.len() {
             if !is_candidate(wanted, i) { continue }
-            if apply_rule(set.rules[i], line, set.trim, mut fields) {
+            if apply_rule(set, i, line, mut work, mut fields) {
                 note_position(set, i, config)
                 return fields
             }
@@ -100,16 +130,28 @@ priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     fields
 }
 
-/// Fill `fields` when `r` matches, and tell whether that named a family.
-priv fn apply_rule(r: Rule, line: str, trim: bool, mut fields: Vec<str>) -> bool {
-    let .Some(captures) = r.matcher.captures(line) else { return false }
+/// Fill `fields` when the rule matches, and tell whether that named a family.
+priv fn apply_rule(
+    set: RuleSet,
+    index: u64,
+    line: str,
+    mut work: Vec<regex.PikeWork>,
+    mut fields: Vec<str>,
+) -> bool {
+    let .Some(program) = compiled(set.programs[index], set.rules[index].source) else { return false }
+    let found = program.with { p =>
+        if work.is_empty() { work.push(p.work()) }
+        regex.captures(p, mut work[0], line)
+    }
+    Shared.release(move program)
+    let .Some(captures) = move found else { return false }
     fields.clear()
-    for template in r.templates {
+    for template in set.rules[index].templates {
         let expanded = std.text.from_utf8_lossy(regex.expand_template(template, line, captures).view_of())
-        if trim { fields.push(trim_space(expanded)) } else { fields.push(move expanded) }
+        if set.trim { fields.push(trim_space(expanded)) } else { fields.push(move expanded) }
     }
     if fields[0].is_empty() { return false }
-    let _ = r.matches.fetch_add(1, .Relaxed)
+    count_match(set.rules[index])
     true
 }
 
@@ -135,6 +177,8 @@ priv fn sort_order(set: RuleSet, mut order: Vec<u64>, threshold: u64) -> bool {
     }
     true
 }
+
+priv fn count_match(r: Rule) { let _ = r.matches.fetch_add(1, .Relaxed) }
 
 priv fn match_count(r: Rule) -> u64 { r.matches.load(.Relaxed) }
 

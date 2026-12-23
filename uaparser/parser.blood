@@ -115,9 +115,9 @@ pub fn Parser.parse(p: Parser, line: str) -> Client needs { std.tasks.Tasks, std
     let want_ua = (p.config.mode & LOOKUP_USER_AGENT) != 0
     let want_os = (p.config.mode & LOOKUP_OS) != 0
     let want_device = (p.config.mode & LOOKUP_DEVICE) != 0
-    let ua: Option<Vec<str>> = if want_ua { cached(p.ua_rules, line) } else { .None }
-    let os: Option<Vec<str>> = if want_os { cached(p.os_rules, line) } else { .None }
-    let device: Option<Vec<str>> = if want_device { cached(p.device_rules, line) } else { .None }
+    let ua: Option<Fields> = if want_ua { cached(p.ua_rules, line) } else { .None }
+    let os: Option<Fields> = if want_os { cached(p.os_rules, line) } else { .None }
+    let device: Option<Fields> = if want_device { cached(p.device_rules, line) } else { .None }
     let missing = (want_ua && ua is .None) || (want_os && os is .None) || (want_device && device is .None)
     if missing {
         let (found_ua, found_os, found_device) = all {
@@ -130,10 +130,10 @@ pub fn Parser.parse(p: Parser, line: str) -> Client needs { std.tasks.Tasks, std
         if found_device is .Some(_) { device = move found_device }
     }
     if p.config.use_sort { check_and_sort(p) }
-    Client { user_agent: ua.map({ move f => user_agent_of(f) }), os: os.map({ move f => os_of(f) }), device: device.map({ move f => device_of(f) }) }
+    Client { user_agent: ua.map(user_agent_of), os: os.map(os_of), device: device.map(device_of) }
 }
 
-priv fn search_if(set: RuleSet, line: str, config: Config, wanted: bool) -> Option<Vec<str>> {
+priv fn search_if(set: RuleSet, line: str, config: Config, wanted: bool) -> Option<Fields> {
     if wanted { .Some(search_and_keep(set, line, config)) } else { .None }
 }
 
@@ -146,16 +146,19 @@ pub fn Parser.parse_os(p: Parser, line: str) -> Os { os_of(lookup(p.os_rules, li
 /// The device `line` names, with family `Other` when no pattern matches.
 pub fn Parser.parse_device(p: Parser, line: str) -> Device { device_of(lookup(p.device_rules, line, p.config)) }
 
-priv fn user_agent_of(f: Vec<str>) -> UserAgent {
-    UserAgent { family: f[0].clone(), major: f[1].clone(), minor: f[2].clone(), patch: f[3].clone() }
+priv fn user_agent_of(move f: Fields) -> UserAgent {
+    let Fields { first, second, third, fourth, .. } = move f
+    UserAgent { family: first, major: second, minor: third, patch: fourth }
 }
 
-priv fn os_of(f: Vec<str>) -> Os {
-    Os { family: f[0].clone(), major: f[1].clone(), minor: f[2].clone(), patch: f[3].clone(), patch_minor: f[4].clone() }
+priv fn os_of(move f: Fields) -> Os {
+    let Fields { first, second, third, fourth, fifth } = move f
+    Os { family: first, major: second, minor: third, patch: fourth, patch_minor: fifth }
 }
 
-priv fn device_of(f: Vec<str>) -> Device {
-    Device { family: f[0].clone(), brand: f[1].clone(), model: f[2].clone() }
+priv fn device_of(move f: Fields) -> Device {
+    let Fields { first, second, third, .. } = move f
+    Device { family: first, brand: second, model: third }
 }
 
 /// Late user agent matches since the last sort.

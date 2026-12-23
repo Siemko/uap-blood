@@ -1,5 +1,5 @@
 /// One pass over a user agent that tells which patterns could match it. Most patterns can only
-/// match a line holding some fixed text, so the others need not be tried.
+/// match a line holding certain fixed texts, so the others need not be tried.
 namespace uaparser
 
 /// Finds every keyword in one pass, whatever its case.
@@ -9,25 +9,34 @@ priv struct Keywords {
     priv width: u64
     /// `next[state * width + column]`, with every fallback already followed.
     priv next: Vec<u32>
-    /// Where each state's rules start in `rules`, with one entry more than there are states.
+    /// Where each state's groups start in `groups`, with one entry more than there are states.
     priv found: Vec<u32>
-    priv rules: Vec<u32>
+    priv groups: Vec<u32>
+    /// The rule each group belongs to.
+    priv owner: Vec<u32>
+    /// How many groups each rule needs.
+    priv needs: Vec<u8>
     /// The rules to try on every line, as a bit set.
     priv always: Vec<u64>
 }
 
-/// Build the automaton. A rule without words is tried on every line.
-priv fn keywords_new(words: Vec<Vec<str>>) -> Keywords {
+/// Build the automaton. A rule is worth trying once each of its groups has a word in the line.
+priv fn keywords_new(rules: Vec<Vec<Vec<str>>>) -> Keywords {
     let columns: Vec<u8> = Vec.filled(256, 0u8)
     let width: u64 = 1
-    let always: Vec<u64> = Vec.filled(words.len() / 64 + 1, 0u64)
-    for r in 0..words.len() {
-        if words[r].is_empty() { always[r / 64] = always[r / 64] | (1u64 << (r % 64)) }
-        for word in words[r] {
-            for b in std.bytes.of_str(word) {
-                if columns[b.to_u64()] == 0 {
-                    columns[b.to_u64()] = width.to_u8()
-                    width += 1
+    let always: Vec<u64> = Vec.filled(rules.len() / 64 + 1, 0u64)
+    let owner: Vec<u32> = []
+    let needs: Vec<u8> = []
+    for r in 0..rules.len() {
+        needs.push(rules[r].len().to_u8())
+        if rules[r].is_empty() { always[r / 64] = always[r / 64] | (1u64 << (r % 64)) }
+        for group in rules[r] {
+            for word in group {
+                for b in std.bytes.of_str(word) {
+                    if columns[b.to_u64()] == 0 {
+                        columns[b.to_u64()] = width.to_u8()
+                        width += 1
+                    }
                 }
             }
         }
@@ -35,19 +44,22 @@ priv fn keywords_new(words: Vec<Vec<str>>) -> Keywords {
     for b in 65..91u64 { columns[b] = columns[b + 32] }
     let next: Vec<u32> = Vec.filled(width, 0u32)
     let ends: Vec<Vec<u32>> = [[]]
-    for r in 0..words.len() {
-        for word in words[r] {
-            let state: u64 = 0
-            for b in std.bytes.of_str(word) {
-                let slot = state * width + columns[b.to_u64()].to_u64()
-                if next[slot] == 0 {
-                    next[slot] = ends.len().to_u32()
-                    ends.push([])
-                    for _i in 0..width { next.push(0u32) }
+    for r in 0..rules.len() {
+        for group in rules[r] {
+            for word in group {
+                let state: u64 = 0
+                for b in std.bytes.of_str(word) {
+                    let slot = state * width + columns[b.to_u64()].to_u64()
+                    if next[slot] == 0 {
+                        next[slot] = ends.len().to_u32()
+                        ends.push([])
+                        for _i in 0..width { next.push(0u32) }
+                    }
+                    state = next[slot].to_u64()
                 }
-                state = next[slot].to_u64()
+                ends[state].push(owner.len().to_u32())
             }
-            ends[state].push(r.to_u32())
+            owner.push(r.to_u32())
         }
     }
     let fallback: Vec<u32> = Vec.filled(ends.len(), 0u32)
@@ -58,7 +70,7 @@ priv fn keywords_new(words: Vec<Vec<str>>) -> Keywords {
         let state = queue[at].to_u64()
         at += 1
         let shorter = fallback[state].to_u64()
-        for r in ends[shorter].clone() { ends[state].push(r) }
+        for g in ends[shorter].clone() { ends[state].push(g) }
         for c in 0..width {
             let to = next[state * width + c]
             if to == 0 {
@@ -70,24 +82,30 @@ priv fn keywords_new(words: Vec<Vec<str>>) -> Keywords {
         }
     }
     let found: Vec<u32> = [0u32]
-    let rules: Vec<u32> = []
+    let groups: Vec<u32> = []
     for state in ends {
-        for r in state { rules.push(r) }
-        found.push(rules.len().to_u32())
+        for g in state { groups.push(g) }
+        found.push(groups.len().to_u32())
     }
-    Keywords { columns, width, next, found, rules, always }
+    Keywords { columns, width, next, found, groups, owner, needs, always }
 }
 
 /// The rules worth trying on `line`, as a bit set.
 priv fn candidates(k: Keywords, line: str) -> Vec<u64> {
     let wanted = k.always.clone()
+    let missing = k.needs.clone()
+    let seen: Vec<u64> = Vec.filled(k.owner.len() / 64 + 1, 0u64)
     let state: u64 = 0
     for i in 0..line.len() {
-        let b = line.byte(i)
-        state = k.next[state * k.width + k.columns[b.to_u64()].to_u64()].to_u64()
+        state = k.next[state * k.width + k.columns[line.byte(i).to_u64()].to_u64()].to_u64()
         for n in k.found[state].to_u64()..k.found[state + 1].to_u64() {
-            let r = k.rules[n].to_u64()
-            wanted[r / 64] = wanted[r / 64] | (1u64 << (r % 64))
+            let g = k.groups[n].to_u64()
+            let bit = 1u64 << (g % 64)
+            if seen[g / 64] & bit != 0 { continue }
+            seen[g / 64] = seen[g / 64] | bit
+            let r = k.owner[g].to_u64()
+            missing[r] = missing[r] - 1
+            if missing[r] == 0 { wanted[r / 64] = wanted[r / 64] | (1u64 << (r % 64)) }
         }
     }
     wanted
@@ -95,20 +113,145 @@ priv fn candidates(k: Keywords, line: str) -> Vec<u64> {
 
 priv fn is_candidate(wanted: Vec<u64>, rule: u64) -> bool { (wanted[rule / 64] >> (rule % 64)) & 1 == 1 }
 
-/// Words in lower case of which every match of `parsed` holds at least one, or none when the
-/// pattern promises nothing. Longer words turn up less often, so those are preferred.
-priv fn required_words(parsed: regex.Parsed) -> Vec<str> {
-    let best: Vec<str> = [literal.text.ascii_lower_str() for literal in parsed.info().required_literals]
-    if shortest(best) >= 4 { return best }
-    for set in parsed.required_literal_sets() {
-        if shortest(set) > shortest(best) { best = [word.ascii_lower_str() for word in set] }
+/// `line` as the keywords read it. Case folding takes `ſ` for an `s` and the Kelvin sign for a `k`;
+/// no other character outside ASCII folds to a letter inside it.
+priv fn keyword_text(line: str) -> str {
+    if std.bytes.is_ascii(line) { return line.clone() }
+    line.replace("\u{17f}", "s").replace("\u{212a}", "k")
+}
+
+/// The words `source` can't match without, in lower case. A match holds a word of every group.
+priv fn required_words(source: str) -> Vec<Vec<str>> { words_between(source, 0, source.len()) }
+
+priv fn words_between(src: [u8], from: u64, to: u64) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let run = std.bytes.Bytes.new()
+    // The best group of each alternative seen so far, together.
+    let either: Vec<str> = []
+    let alternatives = false
+    let at = from
+    while at < to {
+        if src[at] == '|' {
+            end_run(mut run, mut all)
+            if !add_best(all, mut either) { return [] }
+            alternatives = true
+            all.clear()
+            at += 1
+            continue
+        }
+        let end = atom_end(src, at)
+        let next = repeat_end(src, end)
+        // An atom that may be absent promises nothing.
+        let required = end == next || src[end] == '+' || (src[end] == '{' && end + 1 < src.len() && src[end + 1] >= '1' && src[end + 1] <= '9')
+        if src[at] == '(' {
+            end_run(mut run, mut all)
+            let body = group_body(src, at, end)
+            // `(?x)` would give the spaces that follow another meaning.
+            if body == end && std.bytes.find(src, at, end, "x") < end { return [] }
+            if required && body < end {
+                for group in words_between(src, body, end - 1) {
+                    if !all.contains(group) { all.push(group.clone()) }
+                }
+            }
+        } else if required && literal_byte(src, at, end) is .Some(b) {
+            run.push_byte(b)
+            if next != end { end_run(mut run, mut all) }
+        } else {
+            end_run(mut run, mut all)
+        }
+        at = next
     }
-    best
+    end_run(mut run, mut all)
+    if !alternatives { return all }
+    if add_best(all, mut either) { [either] } else { [] }
+}
+
+/// Keep `run` as a word of its own. Two letters are in nearly every line, so they don't count.
+priv fn end_run(mut run: std.bytes.Bytes, mut out: Vec<Vec<str>>) {
+    if run.len() >= 3 {
+        let word: Vec<str> = [std.text.from_utf8_lossy(run.view_of())]
+        if !out.contains(word) { out.push(word) }
+    }
+    run.clear()
+}
+
+/// Add the group whose shortest word is longest, or tell that there is none.
+priv fn add_best(groups: Vec<Vec<str>>, mut out: Vec<str>) -> bool {
+    let best: u64 = 0
+    for i in 1..groups.len() {
+        if shortest(groups[i]) > shortest(groups[best]) { best = i }
+    }
+    if groups.is_empty() { return false }
+    for word in groups[best] { if !out.contains(word) { out.push(word.clone()) } }
+    true
 }
 
 priv fn shortest(words: Vec<str>) -> u64 {
-    if words.is_empty() { return 0 }
     let least = words[0].len()
     for word in words { least = std.num.min(least, word.len()) }
     least
+}
+
+/// The lower-case byte that the escape, class or character at `at` stands for, if it is just one.
+priv fn literal_byte(src: [u8], at: u64, end: u64) -> Option<u8> {
+    let b = src[at]
+    if b == '[' {
+        let first = if src[at + 1] == '\\' { atom_end(src, at + 1) } else { at + 2 }
+        if first >= end { return .None }
+        let .Some(one) = literal_byte(src, at + 1, first) else { return .None }
+        // `[Aa]` is one letter in either case.
+        let same = first + 1 == end - 1 && src[first] != src[at + 1] && one >= 'a' && one <= 'z'
+            && (src[first] | 32) == one
+        return if first == end - 1 || same { .Some(one) } else { .None }
+    }
+    if b == '\\' {
+        let name = src[end - 1]
+        return if end == at + 2 && name < 128 && !is_alphanumeric(name) { .Some(name) } else { .None }
+    }
+    if b >= 128 || b == '.' || b == '^' || b == '$' { return .None }
+    .Some(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+}
+
+priv fn is_alphanumeric(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Where the pattern inside the group at `at` starts. It is `end` for `(?flags)`, and for groups
+/// this doesn't read.
+priv fn group_body(src: [u8], at: u64, end: u64) -> u64 {
+    if src[at + 1] != '?' { return at + 1 }
+    for i in at + 2..end {
+        if src[i] == ':' { return i + 1 }
+        if src[i] == 'x' || !(src[i] == '-' || is_alphanumeric(src[i])) { return end }
+    }
+    end
+}
+
+/// The end of the repeats that start at `at`.
+priv fn repeat_end(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i < src.len() && (src[i] == '?' || src[i] == '*' || src[i] == '+' || src[i] == '{') {
+        if src[i] == '{' { while i < src.len() && src[i] != '}' { i += 1 } }
+        i += 1
+    }
+    std.num.min(i, src.len())
+}
+
+/// The end of the escape, class, group or character at `at`.
+priv fn atom_end(src: [u8], at: u64) -> u64 {
+    if src[at] == '\\' && at + 1 < src.len() { return escape_end(src, at) }
+    if src[at] == '[' { return class_end(src, at) }
+    if src[at] != '(' { return at + 1 }
+    let i = at + 1
+    while i < src.len() && src[i] != ')' { i = atom_end(src, i) }
+    std.num.min(i + 1, src.len())
+}
+
+/// The end of the class at `at`. Only escapes and nested classes mean anything inside one.
+priv fn class_end(src: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < src.len() && src[i] != ']' {
+        i = if src[i] == '[' { class_end(src, i) } else if src[i] == '\\' && i + 1 < src.len() { escape_end(src, i) } else { i + 1 }
+    }
+    std.num.min(i + 1, src.len())
 }

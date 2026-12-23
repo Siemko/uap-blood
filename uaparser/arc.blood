@@ -7,8 +7,8 @@ priv struct ArcCache {
     priv size: u64
     /// How much of `size` the recent entries should get.
     priv target: u64 = 0
-    priv recent: cache.Lru<str, Vec<str>>
-    priv frequent: cache.Lru<str, Vec<str>>
+    priv recent: cache.Lru<str, Fields>
+    priv frequent: cache.Lru<str, Fields>
     /// Keys lately evicted from `recent` and from `frequent`.
     priv recent_ghosts: cache.Lru<str, ()>
     priv frequent_ghosts: cache.Lru<str, ()>
@@ -18,8 +18,8 @@ priv struct ArcCache {
 priv fn arc_new(size: u64) -> ArcCache fails { cache.Error } {
     ArcCache {
         size,
-        recent: cache.Lru.new<str, Vec<str>>(size)?,
-        frequent: cache.Lru.new<str, Vec<str>>(size)?,
+        recent: cache.Lru.new<str, Fields>(size)?,
+        frequent: cache.Lru.new<str, Fields>(size)?,
         recent_ghosts: cache.Lru.new<str, ()>(size)?,
         frequent_ghosts: cache.Lru.new<str, ()>(size)?,
     }
@@ -28,14 +28,14 @@ priv fn arc_new(size: u64) -> ArcCache fails { cache.Error } {
 priv fn arc_len(c: ArcCache) -> u64 { c.recent.len() + c.frequent.len() }
 
 /// Look `key` up. A second use moves it from the recent to the frequent entries.
-priv fn arc_get(mut c: ArcCache, key: str) -> Option<Vec<str>> {
+priv fn arc_get(mut c: ArcCache, key: str) -> Option<Fields> {
     if c.frequent.get(key) is .Some(hit) { return .Some(hit) }
     let .Some(value) = c.recent.remove(key) else { return .None }
     let _ = c.frequent.put(key.clone(), value.clone())
     .Some(value)
 }
 
-priv fn arc_add(mut c: ArcCache, key: str, move value: Vec<str>) {
+priv fn arc_add(mut c: ArcCache, key: str, move value: Fields) {
     if c.recent.remove(key) is .Some(_) || c.frequent.contains(key) {
         let _ = c.frequent.put(key.clone(), move value)
         return
