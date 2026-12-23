@@ -47,8 +47,9 @@ priv enum Step {
     Class { set: u32, next: u32 },
     /// As many characters of a class as fit, then fewer.
     Run { set: u32, min: u32, max: u32, next: u32 },
-    /// As few characters of a class as will do, then more.
-    LazyRun { set: u32, min: u32, max: u32, next: u32 },
+    /// As few characters of a class as will do, then more. Without a limit it has a mark, and
+    /// never goes on from a position it got to before.
+    LazyRun { set: u32, min: u32, max: u32, bit: u32, next: u32 },
     Split { first: u32, second: u32 },
     /// Try the steps that start at `arms` in order, up to a [[NO_STEP]].
     Choice { arms: u32 },
@@ -119,11 +120,31 @@ priv fn compile(mut c: Compiler, source: str, fold: bool) -> Option<Program> {
     c.ok = true
     let flag = fold
     let root = parse_choice(mut c, source, mut flag)
-    if !c.ok || c.at < source.len() { return .None }
+    if !c.ok || c.at < source.len() || !repeats_fit(c, root, 1000) { return .None }
     let last = add_step(mut c, .Match, anything())
     let start = emit(mut c, root, last)
     if !c.ok { return .None }
     .Some(Program { start, marks: c.marks, groups: c.groups + 1, second: second_of(c.out, start, 0) })
+}
+
+/// Whether nested repeats copy nothing more than `limit` times, which is all Go allows.
+priv fn repeats_fit(c: Compiler, id: u32, limit: u32) -> bool {
+    match c.nodes[id.to_u64()] {
+        .Sequence { first } | .Choice { first } => {
+            let item = first
+            while item != NO_STEP {
+                if !repeats_fit(c, item, limit) { return false }
+                item = c.after[item.to_u64()]
+            }
+            true
+        },
+        .Group { body, .. } => repeats_fit(c, body, limit),
+        .Repeat { body, min, max, .. } => {
+            let copies = if max == NO_LIMIT { min } else { max }
+            copies <= limit && repeats_fit(c, body, limit / std.num.max(copies, 1))
+        },
+        _ => true,
+    }
 }
 
 priv fn anything() -> First {
@@ -141,7 +162,7 @@ priv fn second_of(s: Steps, step: u32, depth: u64) -> First {
             First { ascii: text_first(s.text[at.to_u64() + 1]) }
         },
         .Class { next, .. } => s.firsts[next.to_u64()],
-        .Run { set, min, max, next } | .LazyRun { set, min, max, next } => {
+        .Run { set, min, max, next } | .LazyRun { set, min, max, next, .. } => {
             let more = First { ascii: s.sets[set.to_u64()] }
             if min > 1 { return more }
             let first = s.firsts[next.to_u64()]
@@ -255,7 +276,8 @@ priv fn parse_count(mut c: Compiler, src: [u8]) -> u32 {
         count = count * 10 + (src[c.at] - '0').to_u32()
         c.at += 1
     }
-    if c.at == from || count > 1000 { c.ok = false }
+    // Go reads a repeat with a leading zero as text.
+    if c.at == from || count > 1000 || (src[from] == '0' && c.at > from + 1) { c.ok = false }
     count
 }
 
@@ -568,11 +590,13 @@ priv fn emit_repeat(mut c: Compiler, body: u32, min: u32, max: u32, lazy: bool, 
     if single_class(mut c, body) is .Some(set) {
         let first = First { ascii: c.out.sets[set.to_u64()] }
         if min == 0 { first = either(first, after) }
-        return if lazy {
-            add_step(mut c, .LazyRun { set, min, max, next: end }, first)
-        } else {
-            add_step(mut c, .Run { set, min, max, next: end }, first)
+        if !lazy { return add_step(mut c, .Run { set, min, max, next: end }, first) }
+        let bit = NO_STEP
+        if max == NO_LIMIT {
+            bit = c.marks
+            c.marks += 1
         }
+        return add_step(mut c, .LazyRun { set, min, max, bit, next: end }, first)
     }
     let start = end
     let copies = min
@@ -584,7 +608,9 @@ priv fn emit_repeat(mut c: Compiler, body: u32, min: u32, max: u32, lazy: bool, 
         let bit = c.marks
         c.marks += 1
         let again = add_step(mut c, .Mark { bit, next: head }, inside)
-        let loop_start = emit(mut c, body, again)
+        let inner = emit(mut c, body, again)
+        // The first round comes from elsewhere, and must not be tried again from the same position.
+        let loop_start = marked(mut c, inner)
         c.out.steps[head.to_u64()] = split_step(loop_start, end, lazy)
         if min == 0 {
             if can_be_empty(c, body) {

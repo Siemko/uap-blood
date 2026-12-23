@@ -128,7 +128,7 @@ priv fn attempt(s: Steps, start: u32, line: [u8], from: u64, mut w: Scratch) -> 
                 }
                 go = count >= min && end_run_at(s, mut step, line, least, mut at, mut w)
             },
-            .LazyRun { set, min, max, next: _ } => {
+            .LazyRun { set, min, max, .. } => {
                 let members = s.sets[set.to_u64()]
                 let count: u32 = 0
                 while count < min {
@@ -157,11 +157,7 @@ priv fn attempt(s: Steps, start: u32, line: [u8], from: u64, mut w: Scratch) -> 
                 go = next_arm(s, s.rows[entry].to_u64(), mut step, line, at, mut w)
             },
             .Mark { bit, next } => {
-                let index = bit.to_u64() * (line.len() + 1) + at
-                let mask = 1u64 << (index % 64)
-                let word = w.passed[index / 64]
-                go = word & mask == 0
-                w.passed[index / 64] = word | mask
+                go = pass(bit, line, at, mut w)
                 step = next
             },
             .Save { slot, next } => {
@@ -214,6 +210,16 @@ priv fn attempt(s: Steps, start: u32, line: [u8], from: u64, mut w: Scratch) -> 
     }
 }
 
+/// Pass the mark `bit` at `at`, or tell that the search was here before.
+@inline(always)
+priv fn pass(bit: u32, line: [u8], at: u64, mut w: Scratch) -> bool {
+    let index = bit.to_u64() * (line.len() + 1) + at
+    let mask = 1u64 << (index % 64)
+    let word = w.passed[index / 64]
+    w.passed[index / 64] = word | mask
+    word & mask == 0
+}
+
 @inline
 priv fn has_text(text: Vec<u8>, from: u64, len: u64, line: [u8], at: u64) -> bool {
     if at + len > line.len() { return false }
@@ -252,12 +258,13 @@ priv fn extend_run(
     here: bool,
     mut w: Scratch,
 ) -> bool {
-    let .LazyRun { set, next, .. } = s.steps[step.to_u64()] else { return false }
+    let .LazyRun { set, bit, next, .. } = s.steps[step.to_u64()] else { return false }
     let first = s.firsts[next.to_u64()]
     let members = s.sets[set.to_u64()]
     let more = left
     let fits = here
     loop {
+        if fits && bit != NO_STEP && !pass(bit, line, at, mut w) { return false }
         if fits && can_start(first, line, at) {
             if more > 0 { w.retries.push(.Longer { step, at: at.to_u32(), left: more }) }
             step = next
