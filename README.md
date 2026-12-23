@@ -10,14 +10,14 @@ Blood is pre-alpha. This was built and tested with Blood 0.0.19 on macOS arm64.
 ## Use
 
 ```sh
-blood pkg add github:Siemko/uap-blood@v0.1.2 --name uaparser --path uaparser --caps .Scheduler
+blood pkg add github:Siemko/uap-blood@v0.1.3 --name uaparser --path uaparser
 ```
 
 ```blood
 namespace app
 
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, uaparser.Error } {
-    provide { std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.Log.Null } {
         let parser = uaparser.Parser.new(uaparser.Options {})?
         defer uaparser.Parser.close(move parser)
         let client = parser.parse("Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_3; en-us; Silk/1.1.0-80) AppleWebKit/533.16 (KHTML, like Gecko) Version/5.0 Safari/533.16 Silk-Accelerated=true")
@@ -29,8 +29,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, uaparser.Error } 
 ```
 
 `parse_user_agent`, `parse_os` and `parse_device` answer one question each and need no services.
-`.Scheduler` lets `parse` run the three side by side; the package can't reach files or the network.
-Tasks can share one parser by borrowing it.
+The package asks for no capabilities, so it can't reach files or the network. Tasks can share one parser by
+borrowing it.
 
 ## From uap-go
 
@@ -52,6 +52,13 @@ What differs:
 - **Errors.** A bad pattern fails `Error.Regex` instead of panicking.
 - **`new_with_options`** takes the text of the regex file instead of its path.
 - **Closing.** A parser owns mutexes, so Blood makes you `close` it.
+- **Unusual patterns.** uap-core's patterns all run on the port's own engine, which reads them as Go does. What
+  it doesn't read, which only your own definitions could contain, goes to Blood's `pkg/regex`. There,
+  a loop that can match nothing may fill groups differently, and nested repeats that multiply past 1,000 are
+  accepted, while Go refuses them. Lines over 2,000 bytes go there too.
+- **Concurrency.** `parse` runs its lookups one after another: starting tasks for
+  them would take longer than it saves.
+- **Cache.** A cache of 512 entries or more is split into 32 parts, so that tasks seldom wait for each other.
 - **Debug output.** `debug` logs sorts through `std.Log` instead of printing to stdout.
 - **Sorting.** Patterns that matched equally often keep their uap-core order. In uap-go their order is unspecified.
 
@@ -85,6 +92,7 @@ column, the port is faster. Times are for the whole process, including one compi
 | `cold-parse` | the same through `parse` | 2.22 s ± 13 ms | 885 ms ± 8 ms | 2.51 |
 | `cold-16` | `cold` in 16 tasks sharing a parser, 40,240 lines | 1.16 s ± 29 ms | 529 ms ± 8 ms | 2.19 |
 | `hot` | three cached lookups, 20 million times | 2.10 s ± 54 ms | 3.13 s ± 88 ms | 0.67 |
+| `hot-16` | `hot` in 16 tasks sharing a parser, 8 million times |  |  |  |
 | `parser` | cached `parse`, 2 million times | 1.99 s ± 14 ms | 375 ms ± 2 ms | 5.31 |
 | `parser-with-options` | the same without devices, with sorting | 1.31 s ± 19 ms | 276 ms ± 2 ms | 4.76 |
 | `cache-1024` | `parse` on 100,000 random lines of `uas`, cache of 1,024 | 10.74 s ± 79 ms | 4.09 s ± 35 ms | 2.62 |
@@ -92,15 +100,10 @@ column, the port is faster. Times are for the whole process, including one compi
 | `cache-3072` | `parse` on 100,000 random lines of `uas`, cache of 3,072 | 581 ms ± 6 ms | 250 ms ± 3 ms | 2.32 |
 | `cache-4096` | `parse` on 100,000 random lines of `uas`, cache of 4,096 | 582 ms ± 10 ms | 251 ms ± 4 ms | 2.32 |
 
-Before trying any pattern, the port scans the line once for the words the patterns need, and tries only those that
-could match. That makes it 2.2 to 3.4 times as fast when nothing is cached. `parse` starts its three tasks only when
-the cache has no answer, which makes it about 5 times as fast when it has.
-
-It is slower at compiling the patterns (about 43 ms against 11 ms per parser), and at calling `parse_user_agent`,
-`parse_os` and `parse_device` one by one when the answers are cached.
+@PROSE@
 
 uap-go's own three benchmarks are the `parser`, `parser-with-options` and `cache-*` workloads. They
-aren't `blood bench` functions because those can't use services, and `parse` needs `std.tasks.Tasks`.
+aren't `blood bench` functions because those can't use services, and `parse` needs `std.Log`.
 
 `compare` is uap-go's `test.go`: `blood run uap_compare.main -- both 2`.
 
