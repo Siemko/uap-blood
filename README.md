@@ -10,7 +10,7 @@ Blood is pre-alpha. This was built and tested with Blood 0.0.19 on macOS arm64.
 ## Use
 
 ```sh
-blood pkg add github:Siemko/uap-blood@v0.1.1 --name uaparser --path uaparser --caps .Scheduler
+blood pkg add github:Siemko/uap-blood@v0.1.2 --name uaparser --path uaparser --caps .Scheduler
 ```
 
 ```blood
@@ -80,22 +80,24 @@ column, the port is faster. Times are for the whole process, including one compi
 
 | Workload | | uap-go | uap-blood | Go time / Blood time |
 |---|---|---|---|---|
-| `new` | compile the definitions, 20 times | 216 ms ± 1 ms | 829 ms ± 12 ms | 0.26 |
-| `cold` | three lookups, no cache hits, 12,575 lines | 3.84 s ± 163 ms | 2.90 s ± 104 ms | 1.32 |
-| `cold-parse` | the same through `parse` | 2.51 s ± 93 ms | 1.90 s ± 79 ms | 1.32 |
-| `cold-16` | `cold` in 16 tasks sharing a parser, 40,240 lines | 1.38 s ± 140 ms | 1.28 s ± 54 ms | 1.07 |
-| `hot` | three cached lookups, 20 million times | 2.18 s ± 41 ms | 3.53 s ± 130 ms | 0.62 |
-| `parser` | cached `parse`, 2 million times | 1.82 s ± 44 ms | 4.01 s ± 416 ms | 0.45 |
-| `parser-with-options` | the same without devices, with sorting | 1.33 s ± 30 ms | 3.77 s ± 356 ms | 0.35 |
-| `cache-1024` | `parse` on 100,000 random lines of `uas`, cache of 1,024 | 11.55 s ± 545 ms | 8.91 s ± 191 ms | 1.30 |
-| `cache-2048` | `parse` on 100,000 random lines of `uas`, cache of 2,048 | 4.13 s ± 103 ms | 3.12 s ± 170 ms | 1.33 |
-| `cache-3072` | `parse` on 100,000 random lines of `uas`, cache of 3,072 | 632 ms ± 32 ms | 656 ms ± 41 ms | 0.96 |
-| `cache-4096` | `parse` on 100,000 random lines of `uas`, cache of 4,096 | 655 ms ± 50 ms | 709 ms ± 44 ms | 0.92 |
+| `new` | compile the definitions, 20 times | 213 ms ± 2 ms | 863 ms ± 6 ms | 0.25 |
+| `cold` | three lookups, no cache hits, 12,575 lines | 3.72 s ± 14 ms | 1.09 s ± 10 ms | 3.43 |
+| `cold-parse` | the same through `parse` | 2.22 s ± 13 ms | 885 ms ± 8 ms | 2.51 |
+| `cold-16` | `cold` in 16 tasks sharing a parser, 40,240 lines | 1.16 s ± 29 ms | 529 ms ± 8 ms | 2.19 |
+| `hot` | three cached lookups, 20 million times | 2.10 s ± 54 ms | 3.13 s ± 88 ms | 0.67 |
+| `parser` | cached `parse`, 2 million times | 1.99 s ± 14 ms | 375 ms ± 2 ms | 5.31 |
+| `parser-with-options` | the same without devices, with sorting | 1.31 s ± 19 ms | 276 ms ± 2 ms | 4.76 |
+| `cache-1024` | `parse` on 100,000 random lines of `uas`, cache of 1,024 | 10.74 s ± 79 ms | 4.09 s ± 35 ms | 2.62 |
+| `cache-2048` | `parse` on 100,000 random lines of `uas`, cache of 2,048 | 3.63 s ± 22 ms | 1.42 s ± 19 ms | 2.55 |
+| `cache-3072` | `parse` on 100,000 random lines of `uas`, cache of 3,072 | 581 ms ± 6 ms | 250 ms ± 3 ms | 2.32 |
+| `cache-4096` | `parse` on 100,000 random lines of `uas`, cache of 4,096 | 582 ms ± 10 ms | 251 ms ± 4 ms | 2.32 |
 
-The port is about 1.3 times as fast when it has to try the patterns. It is slower at compiling them (about 41 ms
-against 11 ms per parser), at answering from the cache, and at starting the three tasks of a cached `parse`; there,
-calling `parse_user_agent`, `parse_os` and `parse_device` directly is much cheaper. The two are close with 16 tasks
-and with a cache that holds all 2,515 distinct lines.
+Before trying any pattern, the port scans the line once for the words the patterns need, and tries only those that
+could match. That makes it 2.2 to 3.4 times as fast when nothing is cached. `parse` starts its three tasks only when
+the cache has no answer, which makes it about 5 times as fast when it has.
+
+It is slower at compiling the patterns (about 43 ms against 11 ms per parser), and at calling `parse_user_agent`,
+`parse_os` and `parse_device` one by one when the answers are cached.
 
 uap-go's own three benchmarks are the `parser`, `parser-with-options` and `cache-*` workloads. They
 aren't `blood bench` functions because those can't use services, and `parse` needs `std.tasks.Tasks`.
