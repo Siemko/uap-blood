@@ -1,6 +1,9 @@
 /// Trying one section's patterns in order until one names what it found.
 namespace uaparser
 
+priv const SPINS: u64 = 1000
+priv const CACHE_PARTS: u64 = 32
+
 /// A pattern with a template for each field, the family first.
 priv struct Rule {
     /// For the set's own engine, unless only `pkg/regex` reads the pattern or a template.
@@ -35,8 +38,9 @@ priv struct RuleSet {
     priv order: Mutex<Vec<u64>>
     /// Matches found late in the order since the last sort.
     priv misses: Atomic<u64>
-    /// One cache. Locking a `Mutex` moves its value, and a `Vec` is cheaper to move than the cache.
-    priv cache: Mutex<Vec<ArcCache>>
+    /// The answers, split by the line's hash so that tasks seldom wait for each other. Each part is
+    /// a `Vec` of one cache: locking a `Mutex` moves its value, and a `Vec` is cheaper to move.
+    priv caches: Vec<Mutex<Vec<ArcCache>>>
     /// How many fields a rule fills.
     priv width: u64
     priv trim: bool
@@ -61,7 +65,7 @@ priv fn or_group(text: str, fallback: str) -> str {
     if text.is_empty() { fallback.clone() } else { text.clone() }
 }
 
-priv fn rule_set(move rules: Vec<Rule>, move steps: Steps, width: u64, trim: bool, move answers: ArcCache) -> RuleSet {
+priv fn rule_set(move rules: Vec<Rule>, move steps: Steps, width: u64, trim: bool, cache_size: u64) -> RuleSet {
     let order: Vec<u64> = Vec.with_capacity(rules.len())
     let programs = Vec.new_linear<Mutex<Vec<Shared<regex.Pike>>>>()
     let words: Vec<Vec<Vec<str>>> = Vec.with_capacity(rules.len())
@@ -70,8 +74,10 @@ priv fn rule_set(move rules: Vec<Rule>, move steps: Steps, width: u64, trim: boo
         programs.push(Mutex.new(Vec.new_linear<Shared<regex.Pike>>()))
         words.push(rules[i].words.clone())
     }
-    let caches: Vec<ArcCache> = Vec.with_capacity(1)
-    caches.push(move answers)
+    let caches = Vec.new_linear<Mutex<Vec<ArcCache>>>()
+    // A small cache stays whole, or it would forget lines that happen to share a part.
+    let parts: u64 = if cache_size < 512 { 1 } else { CACHE_PARTS }
+    for _i in 0..parts { caches.push(Mutex.new([arc_new((cache_size + parts - 1) / parts)])) }
     RuleSet {
         rules,
         steps,
@@ -79,22 +85,24 @@ priv fn rule_set(move rules: Vec<Rule>, move steps: Steps, width: u64, trim: boo
         keywords: keywords_new(words),
         order: Mutex.new(move order),
         misses: Atomic.new(0),
-        cache: Mutex.new(move caches),
+        caches,
         width,
         trim,
     }
 }
 
 priv fn close_rule_set(move set: RuleSet) {
-    let RuleSet { programs, order, cache, .. } = move set
+    let RuleSet { programs, order, caches, .. } = move set
     programs.drain_with { move p => close_program(move p) }
     let _ = Mutex.into_inner(move order)
-    let _ = Mutex.into_inner(move cache)
+    caches.drain_with { move cache => let _ = Mutex.into_inner(move cache) }
 }
 
 /// The fields for `line`, from the cache when it was asked for before. `hash` is the line's.
 priv fn lookup(set: RuleSet, line: str, hash: u64, config: Config) -> Fields {
-    if set.cache.with({ mut c => arc_get(mut c[0], hash, line) }) is .Some(hit) { return hit }
+    let part = (hash >> 48) % set.caches.len()
+    wait_briefly(set.caches[part])
+    if set.caches[part].with({ mut c => arc_get(mut c[0], hash, line) }) is .Some(hit) { return hit }
     let found = find_fields(set, line, config)
     while found.len() < 5 { found.push("") }
     let fields = Fields {
@@ -105,8 +113,15 @@ priv fn lookup(set: RuleSet, line: str, hash: u64, config: Config) -> Fields {
         fifth: found[4].clone(),
     }
     let (key, kept) = (line.clone(), fields.clone())
-    set.cache.with { mut c => arc_add(mut c[0], hash, key, kept) }
+    wait_briefly(set.caches[part])
+    set.caches[part].with { mut c => arc_add(mut c[0], hash, key, kept) }
     fields
+}
+
+/// Wait for another task to finish with the cache. It takes much less time than it takes the lock
+/// to put a thread to sleep.
+priv fn wait_briefly(cache: Mutex<Vec<ArcCache>>) {
+    for _i in 0..SPINS { if !cache.is_locked() { return } }
 }
 
 /// The cache reads both ends of a hash, so spread it out.

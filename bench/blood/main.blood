@@ -44,6 +44,13 @@ priv fn direct_all(p: uaparser.Parser, lines: Vec<str>) -> u64 {
     sum
 }
 
+priv fn random_all(p: uaparser.Parser, lines: Vec<str>, seed: u64) -> u64 {
+    let sum: u64 = 0
+    let x = seed
+    for _i in 0..500_000 { sum += parse_direct(p, lines[next_random(mut x) % 500]) }
+    sum
+}
+
 /// Run `workload`, returning how many operations it did and how long they took.
 priv fn measure(
     workload: str,
@@ -58,7 +65,7 @@ priv fn measure(
     }
     let size: i64 = match workload {
         "cold" | "cold-parse" | "cold-16" => 1,
-        "hot" | "parser" | "parser-with-options" | "cache-1024" => 1024,
+        "hot" | "hot-16" | "parser" | "parser-with-options" | "cache-1024" => 1024,
         "cache-2048" => 2048,
         "cache-3072" => 3072,
         "cache-4096" => 4096,
@@ -97,6 +104,13 @@ priv fn measure(
         for i in 0..16 { ids.push(i) }
         for n in std.tasks.par_map(ids, { _ => direct_all(p, lines) }) { sum += n }
         ops *= 16
+    } else if workload == "hot-16" {
+        for line in lines[0..500] { sum += parse_direct(p, line) }
+        start = std.perf.now_ns()
+        let seeds: Vec<u64> = []
+        for i in 0..16 { seeds.push(i) }
+        for n in std.tasks.par_map(seeds, { seed => random_all(p, lines, seed) }) { sum += n }
+        ops = 16 * 500_000
     } else if workload == "hot" {
         ops = 20_000_000
         for i in 0..ops { sum += parse_direct(p, sample[i % sample.len()]) }

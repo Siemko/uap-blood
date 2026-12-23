@@ -16,7 +16,7 @@ for input in uas build/corpus.txt; do
 done
 
 # Whole processes, so each time includes reading and compiling the definitions once.
-for workload in new cold cold-parse cold-16 hot parser parser-with-options \
+for workload in new cold cold-parse cold-16 hot hot-16 parser parser-with-options \
   cache-1024 cache-2048 cache-3072 cache-4096; do
   case "$workload" in
     cache-*) input=uas ;;

@@ -70,7 +70,7 @@ func measure(workload string, lines []string) (int, time.Duration) {
 		return 20, time.Since(start)
 	}
 	sizes := map[string]int{
-		"cold": 1, "cold-parse": 1, "cold-16": 1, "hot": 1024, "parser": 1024, "parser-with-options": 1024,
+		"cold": 1, "cold-parse": 1, "cold-16": 1, "hot": 1024, "hot-16": 1024, "parser": 1024, "parser-with-options": 1024,
 		"cache-1024": 1024, "cache-2048": 2048, "cache-3072": 3072, "cache-4096": 4096,
 	}
 	size, ok := sizes[workload]
@@ -124,6 +124,26 @@ func measure(workload string, lines []string) (int, time.Duration) {
 			sum += n
 		}
 		ops *= 16
+	case "hot-16":
+		directAll(p, lines[:500])
+		start = time.Now()
+		var wg sync.WaitGroup
+		sums := make([]int, 16)
+		for i := range sums {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				x := uint64(i)
+				for range 500_000 {
+					sums[i] += parseDirect(p, lines[nextRandom(&x)%500])
+				}
+			}()
+		}
+		wg.Wait()
+		for _, n := range sums {
+			sum += n
+		}
+		ops = 16 * 500_000
 	case "hot":
 		ops = 20_000_000
 		for i := 0; i < ops; i++ {

@@ -95,9 +95,9 @@ pub fn Parser.new(move options: Options) -> Parser fails { Error } {
             match_idx_not_ok: std.num.max(options.match_idx_not_ok, 0).to_u64(),
             debug: options.debug,
         },
-        ua_rules: rule_set(move ua, move ua_steps.out, 4, false, arc_new(entries)),
-        os_rules: rule_set(move os, move os_steps.out, 5, false, arc_new(entries)),
-        device_rules: rule_set(move device, move device_steps.out, 3, true, arc_new(entries)),
+        ua_rules: rule_set(move ua, move ua_steps.out, 4, false, entries),
+        os_rules: rule_set(move os, move os_steps.out, 5, false, entries),
+        device_rules: rule_set(move device, move device_steps.out, 3, true, entries),
     }
 }
 
