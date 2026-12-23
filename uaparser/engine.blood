@@ -35,28 +35,43 @@ priv const MAX_LINE: u64 = 2000
 
 /// Find the first match of `p` in `line`, leaving its groups in `w.slots`.
 priv fn search(s: Steps, p: Program, line: [u8], mut w: Scratch) -> bool {
+    let at = next_start(p, line, 0)
+    if at > line.len() { return false }
     w.slots.clear()
     for _i in 0..p.groups * 2 { w.slots.push(NO_STEP) }
     let words = (p.marks.to_u64() * (line.len() + 1)) / 64 + 1
     for i in 0..std.num.min(words, w.passed.len()) { w.passed[i] = 0 }
     while w.passed.len() < words { w.passed.push(0) }
     w.retries.clear()
-    let first = s.firsts[p.start.to_u64()]
-    let set = first.ascii
-    if !(s.steps[p.start.to_u64()] is .Start { .. }) {
-        for at in 0..line.len() {
-            let b = line[at]
-            // A match can't start inside a character.
-            let fits = if b < 128 {
-                holds_ascii(set, b) && can_start(p.second, line, at + 1)
-            } else {
-                set.wide != 0 && b >= 0xc0
-            }
-            if fits && matches_at(s, p, line, at, mut w) { return true }
-        }
-        return first.empty && matches_at(s, p, line, line.len(), mut w)
+    while at <= line.len() {
+        if matches_at(s, p, line, at, mut w) { return true }
+        at = next_start(p, line, at + 1)
     }
-    can_start(first, line, 0) && matches_at(s, p, line, 0, mut w)
+    false
+}
+
+/// The first position from `from` on where a match may start, or one past the end of the line.
+priv fn next_start(p: Program, line: [u8], from: u64) -> u64 {
+    let nowhere = line.len() + 1
+    if p.anchored { return if from == 0 && can_start(p.first, line, 0) { 0 } else { nowhere } }
+    let set = p.first.ascii
+    let at = from
+    while at < line.len() {
+        if p.lead != NO_STEP {
+            at = std.bytes.find_byte(line, at, line.len(), p.lead.to_u8())
+            if at >= line.len() { break }
+        }
+        let b = line[at]
+        // A match can't start inside a character.
+        let fits = if b < 128 {
+            holds_ascii(set, b) && can_start(p.second, line, at + 1)
+        } else {
+            set.wide != 0 && b >= 0xc0
+        }
+        if fits { return at }
+        at += 1
+    }
+    if from <= line.len() && p.first.empty { line.len() } else { nowhere }
 }
 
 priv fn matches_at(s: Steps, p: Program, line: [u8], at: u64, mut w: Scratch) -> bool {
@@ -152,7 +167,7 @@ priv fn attempt(s: Steps, start: u32, line: [u8], from: u64, mut w: Scratch) -> 
                 }
             },
             .Choice { arms } => go = next_arm(s, arms.to_u64(), mut step, line, at, mut w),
-            .Switch { row } => {
+            .Switch { row, .. } => {
                 let entry = row.to_u64() + (if at < line.len() { line[at].to_u64() } else { 256 })
                 go = next_arm(s, s.rows[entry].to_u64(), mut step, line, at, mut w)
             },

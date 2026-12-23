@@ -53,8 +53,8 @@ priv enum Step {
     Split { first: u32, second: u32 },
     /// Try the steps that start at `arms` in order, up to a [[NO_STEP]].
     Choice { arms: u32 },
-    /// The same, with a list for each byte the line may go on with.
-    Switch { row: u32 },
+    /// The same, with a list for each byte the line may go on with. `arms` lists them all.
+    Switch { row: u32, arms: u32 },
     /// Go on only the first time the search gets here at this position.
     Mark { bit: u32, next: u32 },
     Save { slot: u32, next: u32 },
@@ -89,6 +89,11 @@ priv struct Program {
     priv marks: u32
     /// Capture groups, with the whole match as the first.
     priv groups: u32
+    /// It can only match at the start of the line.
+    priv anchored: bool
+    priv first: First
+    /// The one byte every match starts with, or [[NO_STEP]].
+    priv lead: u32
     /// What a match can go on with after an ASCII character.
     priv second: First
 }
@@ -124,7 +129,22 @@ priv fn compile(mut c: Compiler, source: str, fold: bool) -> Option<Program> {
     let last = add_step(mut c, .Match, anything())
     let start = emit(mut c, root, last)
     if !c.ok { return .None }
-    .Some(Program { start, marks: c.marks, groups: c.groups + 1, second: second_of(c.out, start, 0) })
+    let first = c.out.firsts[start.to_u64()]
+    .Some(Program {
+        start,
+        marks: c.marks,
+        groups: c.groups + 1,
+        anchored: c.out.steps[start.to_u64()] is .Start { .. },
+        first,
+        lead: lone_byte(first),
+        second: second_of(c.out, start, 0),
+    })
+}
+
+priv fn lone_byte(first: First) -> u32 {
+    let set = first.ascii
+    if set.wide != 0 || first.empty || set.low.popcount() + set.high.popcount() != 1 { return NO_STEP }
+    if set.low != 0 { set.low.trailing_zeros().to_u32() } else { set.high.trailing_zeros().to_u32() + 64 }
 }
 
 /// Whether nested repeats copy nothing more than `limit` times, which is all Go allows.
@@ -170,7 +190,7 @@ priv fn second_of(s: Steps, step: u32, depth: u64) -> First {
             if min == 0 { either(first, second_of(s, next, depth + 1)) } else { first }
         },
         .Split { first, second } => either(second_of(s, first, depth + 1), second_of(s, second, depth + 1)),
-        .Choice { arms } => {
+        .Choice { arms } | .Switch { arms, .. } => {
             let all = First {}
             let i = arms.to_u64()
             while s.arms[i] != NO_STEP {
@@ -179,7 +199,6 @@ priv fn second_of(s: Steps, step: u32, depth: u64) -> First {
             }
             all
         },
-        .Switch { .. } => anything(),
         .Mark { next, .. } | .Save { next, .. } | .Start { next } | .WordEdge { next, .. } => second_of(s, next, depth + 1),
         .End { .. } => First { empty: true },
     }
@@ -559,6 +578,8 @@ priv fn emit_choice(mut c: Compiler, id: u32, next: u32) -> u32 {
 /// List the arms worth trying for each byte.
 priv fn emit_switch(mut c: Compiler, arms: Vec<u32>, first: First) -> u32 {
     let row = c.out.rows.len().to_u32()
+    let every = c.out.arms.len().to_u32()
+    for arm in arms { c.out.arms.push(arm) }
     let nothing = c.out.arms.len().to_u32()
     c.out.arms.push(NO_STEP)
     for b in 0..128u64 {
@@ -579,7 +600,7 @@ priv fn emit_switch(mut c: Compiler, arms: Vec<u32>, first: First) -> u32 {
     c.out.rows.push(c.out.arms.len().to_u32())
     for arm in arms { if c.out.firsts[arm.to_u64()].empty { c.out.arms.push(arm) } }
     c.out.arms.push(NO_STEP)
-    add_step(mut c, .Switch { row }, first)
+    add_step(mut c, .Switch { row, arms: every }, first)
 }
 
 priv fn emit_repeat(mut c: Compiler, body: u32, min: u32, max: u32, lazy: bool, next: u32) -> u32 {
