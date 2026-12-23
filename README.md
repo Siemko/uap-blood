@@ -87,20 +87,34 @@ column, the port is faster. Times are for the whole process, including one compi
 
 | Workload | | uap-go | uap-blood | Go time / Blood time |
 |---|---|---|---|---|
-| `new` | compile the definitions, 20 times | 213 ms ± 2 ms | 863 ms ± 6 ms | 0.25 |
-| `cold` | three lookups, no cache hits, 12,575 lines | 3.72 s ± 14 ms | 1.09 s ± 10 ms | 3.43 |
-| `cold-parse` | the same through `parse` | 2.22 s ± 13 ms | 885 ms ± 8 ms | 2.51 |
-| `cold-16` | `cold` in 16 tasks sharing a parser, 40,240 lines | 1.16 s ± 29 ms | 529 ms ± 8 ms | 2.19 |
-| `hot` | three cached lookups, 20 million times | 2.10 s ± 54 ms | 3.13 s ± 88 ms | 0.67 |
-| `hot-16` | `hot` in 16 tasks sharing a parser, 8 million times |  |  |  |
-| `parser` | cached `parse`, 2 million times | 1.99 s ± 14 ms | 375 ms ± 2 ms | 5.31 |
-| `parser-with-options` | the same without devices, with sorting | 1.31 s ± 19 ms | 276 ms ± 2 ms | 4.76 |
-| `cache-1024` | `parse` on 100,000 random lines of `uas`, cache of 1,024 | 10.74 s ± 79 ms | 4.09 s ± 35 ms | 2.62 |
-| `cache-2048` | `parse` on 100,000 random lines of `uas`, cache of 2,048 | 3.63 s ± 22 ms | 1.42 s ± 19 ms | 2.55 |
-| `cache-3072` | `parse` on 100,000 random lines of `uas`, cache of 3,072 | 581 ms ± 6 ms | 250 ms ± 3 ms | 2.32 |
-| `cache-4096` | `parse` on 100,000 random lines of `uas`, cache of 4,096 | 582 ms ± 10 ms | 251 ms ± 4 ms | 2.32 |
+| `new` | compile the definitions, 20 times | 217 ms ± 5 ms | 68 ms ± 1 ms | 3.20 |
+| `cold` | three lookups, no cache hits, 12,575 lines | 3.72 s ± 22 ms | 42 ms ± 1 ms | 88.99 |
+| `cold-parse` | the same through `parse` | 2.22 s ± 7 ms | 42 ms ± 0 ms | 53.07 |
+| `cold-16` | `cold` in 16 tasks sharing a parser, 40,240 lines | 1.11 s ± 40 ms | 61 ms ± 1 ms | 18.15 |
+| `hot` | three cached lookups, 20 million times | 2.07 s ± 45 ms | 1.61 s ± 11 ms | 1.28 |
+| `hot-16` | `hot` in 16 tasks sharing a parser, 8 million times | 4.36 s ± 178 ms | 559 ms ± 4 ms | 7.81 |
+| `parser` | cached `parse`, 2 million times | 2.01 s ± 31 ms | 180 ms ± 3 ms | 11.17 |
+| `parser-with-options` | the same without devices, with sorting | 1.32 s ± 19 ms | 126 ms ± 2 ms | 10.50 |
+| `cache-1024` | `parse` on 100,000 random lines of `uas`, cache of 1,024 | 10.62 s ± 25 ms | 203 ms ± 1 ms | 52.25 |
+| `cache-2048` | `parse` on 100,000 random lines of `uas`, cache of 2,048 | 3.68 s ± 23 ms | 100 ms ± 1 ms | 36.73 |
+| `cache-3072` | `parse` on 100,000 random lines of `uas`, cache of 3,072 | 581 ms ± 5 ms | 35 ms ± 1 ms | 16.46 |
+| `cache-4096` | `parse` on 100,000 random lines of `uas`, cache of 4,096 | 577 ms ± 4 ms | 34 ms ± 0 ms | 17.12 |
 
-@PROSE@
+Most of the gain comes from trying fewer patterns, and trying them faster. The port scans the line once for the
+words the patterns need and tries only those that could match, on a small backtracking engine that remembers where
+it has been, so that no line takes it exponential time. Without a cached answer, the three lookups take about 3 µs
+together. The closest race is `hot`, where both sides do little more than hash the line and find it in a table.
+
+The Rust crate [ua-parser](https://crates.io/crates/ua-parser) 0.2.2 also filters its patterns first. On the lines of
+`cold`, with the same definitions and timed inside each process, five runs of each gave:
+
+| | ua-parser (Rust) | uap-blood |
+|---|---|---|
+| compile the definitions | 46 to 49 ms | 3.1 to 3.3 ms |
+| three lookups, nothing cached | 3.4 to 3.8 µs | 2.7 to 2.9 µs |
+
+The Rust figure leaves out its first pass over the lines, which takes about 8.6 µs a line; the one for the port
+includes it. That comparison isn't part of `bench/run.sh`.
 
 uap-go's own three benchmarks are the `parser`, `parser-with-options` and `cache-*` workloads. They
 aren't `blood bench` functions because those can't use services, and `parse` needs `std.Log`.
