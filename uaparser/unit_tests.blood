@@ -3,7 +3,7 @@ namespace uaparser
 
 priv fn found(pattern: str, line: str) -> str {
     match (try compile_regex("", pattern)) {
-        .Ok(m) => match m.captures(line) {
+        .Ok((m, _)) => match m.captures(line) {
             .Some(c) => c.text(line, 0) ?? "",
             .None => "no match",
         },
@@ -37,7 +37,7 @@ test "alternatives prefer the leftmost, then the first" {
 }
 
 test "flags apply to the whole pattern" {
-    let m = compile_regex("i", "(chrome)|x")?
+    let (m, _) = compile_regex("i", "(chrome)|x")?
     assert m.captures("CHROME") is .Some(_)
     assert m.captures("X") is .Some(_)
 }
@@ -149,4 +149,29 @@ test "the README example" {
         assert client.os == .Some(Os { family: "Android" })
         assert client.device == .Some(Device { family: "Kindle", brand: "Amazon", model: "Kindle" })
     }
+}
+
+test "a pattern's required words" {
+    assert required_words(regex.parse_runtime("(?i)(Chrome)/(\\d+)")?) == ["chrome"]
+    assert required_words(regex.parse_runtime("(Fennec|Phoenix)x?")?) == ["fennec", "phoenix"]
+    assert required_words(regex.parse_runtime("a?|[bc]")?).is_empty()
+    // A Kelvin sign folds to `k` and a long s to `s`, so neither letter is promised.
+    assert required_words(regex.parse_runtime("(?i)risk")?) == ["ri"]
+}
+
+test "keywords are found in any case, inside each other and at the ends" {
+    let k = keywords_new([["phone"], ["iphone", "ipad"], [], ["one"], ["zz"]])
+    assert candidates(k, "iPhone")[0] == 0b01111
+    assert candidates(k, "x iPaD")[0] == 0b00110
+    assert candidates(k, "ones")[0] == 0b01100
+    assert candidates(k, "")[0] == 0b00100
+}
+
+test "a line that is not ASCII follows Unicode rules" {
+    let defs = RegexDefinitions.parse("user_agent_parsers:\n  - regex: '(?i)(k.y)'\n")?
+    let p = Parser.new(Options { definitions: .Some(defs) })?
+    defer Parser.close(move p)
+    assert p.parse_user_agent("KéY").family == "KéY"
+    assert p.parse_user_agent("\u{212a}ey").family == "\u{212a}ey"
+    assert p.parse_user_agent("KeY").family == "KeY"
 }

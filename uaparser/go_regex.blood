@@ -3,11 +3,12 @@
 /// `[`, `&&`, `--` and `~~` a meaning inside a class.
 namespace uaparser
 
-/// Compile `expr` with Go's `(?flags)` prefix.
-priv fn compile_regex(flags: str, expr: str) -> regex.Matcher fails { Error } {
+/// Compile `expr` with Go's `(?flags)` prefix, also returning the words a match must hold.
+priv fn compile_regex(flags: str, expr: str) -> (regex.Matcher, Vec<str>) fails { Error } {
     let source = if flags.is_empty() { go_syntax(expr) } else { "(?$flags)${go_syntax(expr)}" }
     try {
-        regex.Matcher.compile(source, regex.CompileOptions { budget: .Runtime })?
+        let parsed = regex.parse_runtime(source)?
+        (regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?, required_words(parsed))
     } catch {
         regex.Refused { why, .. } => fail Error.Regex { regex: expr.clone(), why },
     }

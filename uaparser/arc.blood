@@ -29,7 +29,8 @@ priv fn arc_len(c: ArcCache) -> u64 { c.recent.len() + c.frequent.len() }
 
 /// Look `key` up. A second use moves it from the recent to the frequent entries.
 priv fn arc_get(mut c: ArcCache, key: str) -> Option<Vec<str>> {
-    let .Some(value) = c.recent.remove(key) else { return c.frequent.get(key) }
+    if c.frequent.get(key) is .Some(hit) { return .Some(hit) }
+    let .Some(value) = c.recent.remove(key) else { return .None }
     let _ = c.frequent.put(key.clone(), value.clone())
     .Some(value)
 }

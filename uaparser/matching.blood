@@ -4,6 +4,8 @@ namespace uaparser
 /// A compiled pattern with a template for each field, the family first.
 priv struct Rule {
     priv matcher: regex.Matcher
+    /// Every match holds at least one of these, unless there are none.
+    priv words: Vec<str>
     priv templates: Vec<str>
     priv matches: Atomic<u64>
 }
@@ -11,6 +13,7 @@ priv struct Rule {
 /// The patterns of one lookup, and the order to try them in.
 priv struct RuleSet {
     priv rules: Vec<Rule>
+    priv keywords: Keywords
     priv order: Mutex<Vec<u64>>
     /// Matches found late in the order since the last sort.
     priv misses: Atomic<u64>
@@ -21,7 +24,8 @@ priv struct RuleSet {
 }
 
 priv fn rule(flags: str, expr: str, move templates: Vec<str>) -> Rule fails { Error } {
-    Rule { matcher: compile_regex(flags, expr)?, templates, matches: Atomic.new(0) }
+    let (matcher, words) = compile_regex(flags, expr)?
+    Rule { matcher, words, templates, matches: Atomic.new(0) }
 }
 
 /// `text`, or `fallback` when a definition leaves the replacement out.
@@ -31,8 +35,20 @@ priv fn or_group(text: str, fallback: str) -> str {
 
 priv fn rule_set(move rules: Vec<Rule>, width: u64, trim: bool, move answers: ArcCache) -> RuleSet {
     let order: Vec<u64> = Vec.with_capacity(rules.len())
-    for i in 0..rules.len() { order.push(i) }
-    RuleSet { rules, order: Mutex.new(move order), misses: Atomic.new(0), cache: Mutex.new(move answers), width, trim }
+    let words: Vec<Vec<str>> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() {
+        order.push(i)
+        words.push(rules[i].words.clone())
+    }
+    RuleSet {
+        rules,
+        keywords: keywords_new(words),
+        order: Mutex.new(move order),
+        misses: Atomic.new(0),
+        cache: Mutex.new(move answers),
+        width,
+        trim,
+    }
 }
 
 priv fn close_rule_set(move set: RuleSet) {
@@ -43,7 +59,13 @@ priv fn close_rule_set(move set: RuleSet) {
 
 /// The fields for `line`, from the cache when it was asked for before.
 priv fn lookup(set: RuleSet, line: str, config: Config) -> Vec<str> {
-    if set.cache.with({ mut c => arc_get(mut c, line) }) is .Some(hit) { return hit }
+    if cached(set, line) is .Some(hit) { return hit }
+    search_and_keep(set, line, config)
+}
+
+priv fn cached(set: RuleSet, line: str) -> Option<Vec<str>> { set.cache.with { mut c => arc_get(mut c, line) } }
+
+priv fn search_and_keep(set: RuleSet, line: str, config: Config) -> Vec<str> {
     let fields = find_fields(set, line, config)
     set.cache.with { mut c => arc_add(mut c, line, fields.clone()) }
     fields
@@ -53,10 +75,12 @@ priv fn lookup(set: RuleSet, line: str, config: Config) -> Vec<str> {
 /// `Other`, and like uap-go the other fields keep what the last matching rule gave them.
 priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
     let fields: Vec<str> = []
+    let wanted = candidates(set.keywords, line)
     if config.use_sort {
         // Searching a copy keeps the lock short and a concurrent sort out of the way.
         let order = set.order.with { mut order => order.clone() }
         for i in 0..order.len() {
+            if !is_candidate(wanted, order[i]) { continue }
             if apply_rule(set.rules[order[i]], line, set.trim, mut fields) {
                 note_position(set, i, config)
                 return fields
@@ -64,6 +88,7 @@ priv fn find_fields(set: RuleSet, line: str, config: Config) -> Vec<str> {
         }
     } else {
         for i in 0..set.rules.len() {
+            if !is_candidate(wanted, i) { continue }
             if apply_rule(set.rules[i], line, set.trim, mut fields) {
                 note_position(set, i, config)
                 return fields
