@@ -1,4 +1,4 @@
-/// The Blood side of the benchmark and differential check. `bench/go` is the same program on uap-go.
+/// The `uap_bench` program: the benchmarks of uap-go's `benchmark_test.go`.
 Package {
     name: "uap_bench"
     version: "0.1.0"
