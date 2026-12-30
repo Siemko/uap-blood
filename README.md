@@ -60,5 +60,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, uaparser.Error } 
 
 # Authors
 
-uap-go is by Yihuan Zhou, based on the Java implementation by Steve Jiang and using agent data from
-BrowserScope.
+* [Dominik Guzy](https://github.com/Siemko)
+
+(Based on uap-go by Yihuan Zhou, which is based on the Java implementation by Steve Jiang and uses agent data
+from BrowserScope)
